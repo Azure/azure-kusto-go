@@ -31,6 +31,8 @@ func TestConfigurationFactoryCorrectEndpointRequests(t *testing.T) {
 	}{
 		{"engine", "https://cluster.kusto.windows.net", nil, "ingest-cluster.kusto.windows.net"},
 		{"dm", "https://ingest-cluster.kusto.windows.net", nil, "ingest-cluster.kusto.windows.net"},
+		{"fabric-engine", "https://cluster.z7.kusto.fabric.microsoft.com", nil, "ingest-cluster.z7.kusto.fabric.microsoft.com"},
+		{"fabric-dm", "https://ingest-cluster.z7.kusto.fabric.microsoft.com", nil, "ingest-cluster.z7.kusto.fabric.microsoft.com"},
 		{"opt-out", "https://cluster.kusto.windows.net", []ClientOption{WithoutEndpointCorrection()}, "cluster.kusto.windows.net"},
 		{"override", "https://cluster.kusto.windows.net", []ClientOption{WithDMURL("https://override.kusto.windows.net")}, "ingest-override.kusto.windows.net"},
 	} {
@@ -91,6 +93,8 @@ func TestFactoriesCorrectEndpointRequests(t *testing.T) {
 			wantEngine string
 		}{
 			{"correct-roles", engine, dm, nil, dm, engine},
+			{"fabric", "https://cluster.z7.kusto.fabric.microsoft.com", "https://ingest-cluster.z7.kusto.fabric.microsoft.com",
+				nil, "https://ingest-cluster.z7.kusto.fabric.microsoft.com", "https://cluster.z7.kusto.fabric.microsoft.com"},
 			{"already-correct", dm, engine, nil, dm, engine},
 			{"shared-cluster-url", engine, engine, nil, dm, engine},
 			{"option-overrides", dm, engine, []ClientOption{

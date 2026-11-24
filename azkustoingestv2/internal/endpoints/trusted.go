@@ -75,6 +75,7 @@ func extractTLD(hostname string) string {
 // WellKnownKustoEndpoints contains the well-known Kusto endpoint suffixes.
 var WellKnownKustoEndpoints = []MatchRule{
 	{Suffix: ".kusto.windows.net", Exact: false},
+	{Suffix: ".kusto.fabric.microsoft.com", Exact: false},
 	{Suffix: ".kustomfa.windows.net", Exact: false},
 	{Suffix: ".kusto.chinacloudapi.cn", Exact: false},
 	{Suffix: ".kusto.cloudapi.de", Exact: false},

@@ -83,6 +83,8 @@ func TestKustoTrustedEndpointsValidateEndpointURL(t *testing.T) {
 	}{
 		{"https://ingest-cluster.kusto.windows.net:443/v1/rest/ingestion", false, false},
 		{"https://CLUSTER.KUSTO.WINDOWS.NET", false, false},
+		{"https://ingest-cluster.z7.kusto.fabric.microsoft.com:443/v1/rest/ingestion/configuration", false, false},
+		{"https://CLUSTER.Z7.KUSTO.FABRIC.MICROSOFT.COM", false, false},
 		{"http://localhost:8080", false, false},
 		{"http://127.0.0.1:8080", false, false},
 		{"http://[::1]:8080", false, false},
@@ -91,6 +93,8 @@ func TestKustoTrustedEndpointsValidateEndpointURL(t *testing.T) {
 		{"https://localhost.example", false, true},
 		{"https://notlocalhost.example", false, true},
 		{"https://cluster.kusto.windows.net.example", false, true},
+		{"https://cluster.kusto.fabric.microsoft.com.example", false, true},
+		{"https://notkusto.fabric.microsoft.com", false, true},
 		{"https://cluster.kusto.windows.net@untrusted.example", false, true},
 		{"https://user@cluster.kusto.windows.net", false, true},
 		{"cluster.kusto.windows.net", false, true},
