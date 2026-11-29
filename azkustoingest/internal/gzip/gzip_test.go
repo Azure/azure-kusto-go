@@ -9,7 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"time"
+	"testing/synctest"
 )
 
 const letterBytes = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -126,39 +126,54 @@ func (r *blockingReader) Read([]byte) (int, error) {
 func TestStreamerResetWhileSourceBlocked(t *testing.T) {
 	t.Parallel()
 
-	first := &blockingReader{started: make(chan struct{}), release: make(chan struct{})}
-	streamer := New()
-	streamer.Reset(io.NopCloser(first))
-	<-first.started
-	if err := streamer.Close(); err != nil {
-		t.Fatalf("Close: got err == %v, want nil", err)
-	}
-
-	secondRead, secondWrite := io.Pipe()
-	streamer.Reset(secondRead)
-
-	close(first.release)
-	// Give the first producer time to finish while the second stream is still open.
-	time.Sleep(100 * time.Millisecond)
-
 	const want = "d,e,f\n"
-	go func() {
-		_, err := io.WriteString(secondWrite, want)
-		_ = secondWrite.CloseWithError(err)
-	}()
+	for name, releaseEarly := range map[string]bool{
+		"first producer ends while the second stream is open": true,
+		"first producer ends after the second stream is done": false,
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				first := &blockingReader{started: make(chan struct{}), release: make(chan struct{})}
+				streamer := New()
+				streamer.Reset(io.NopCloser(first))
+				<-first.started
+				if err := streamer.Close(); err != nil {
+					t.Fatalf("Close: got err == %v, want nil", err)
+				}
 
-	gzipReader, err := gzip.NewReader(streamer)
-	if err != nil {
-		t.Fatalf("gzip.NewReader: got err == %v, want nil", err)
-	}
-	got, err := io.ReadAll(gzipReader)
-	if err != nil {
-		t.Fatalf("reading the second stream: got err == %v, want nil", err)
-	}
-	if string(got) != want {
-		t.Fatalf("second stream: got %q, want %q", got, want)
-	}
-	if streamer.InputSize() != int64(len(want)) {
-		t.Fatalf("InputSize: got %d, want %d", streamer.InputSize(), len(want))
+				secondRead, secondWrite := io.Pipe()
+				streamer.Reset(secondRead)
+
+				if releaseEarly {
+					close(first.release)
+					synctest.Wait()
+				}
+
+				go func() {
+					_, err := io.WriteString(secondWrite, want)
+					_ = secondWrite.CloseWithError(err)
+				}()
+
+				gzipReader, err := gzip.NewReader(streamer)
+				if err != nil {
+					t.Fatalf("gzip.NewReader: got err == %v, want nil", err)
+				}
+				got, err := io.ReadAll(gzipReader)
+				if err != nil {
+					t.Fatalf("reading the second stream: got err == %v, want nil", err)
+				}
+				if string(got) != want {
+					t.Fatalf("second stream: got %q, want %q", got, want)
+				}
+
+				if !releaseEarly {
+					close(first.release)
+					synctest.Wait()
+				}
+				if streamer.InputSize() != int64(len(want)) {
+					t.Fatalf("InputSize: got %d, want %d", streamer.InputSize(), len(want))
+				}
+			})
+		})
 	}
 }
