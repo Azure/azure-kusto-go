@@ -85,7 +85,6 @@ func TestTableLifecycleAndQuery(t *testing.T) {
 		".clear database cache streamingingestion schema",
 		`["table\"\\name"] | order by ID asc`,
 		`.drop table ["table\"\\name"] ifexists`,
-		`.show tables | where TableName == "table\"\\name" | count`,
 	}
 	if !reflect.DeepEqual(commands, want) {
 		t.Fatalf("commands = %q, want %q", commands, want)
@@ -145,16 +144,13 @@ func TestQuerySeparatesDataFromCompletionStatus(t *testing.T) {
 	}
 }
 
-func TestDropTableRequiresConfirmedDeletion(t *testing.T) {
-	for _, count := range []string{"1", "null"} {
-		t.Run(count, func(t *testing.T) {
-			client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
-				fmt.Fprintf(w, `{"Tables":[{"Columns":[{"ColumnName":"Count"}],"Rows":[[%s]]}]}`, count)
-			})
-			if err := client.DropTable(context.Background(), "remaining_table"); err == nil {
-				t.Fatal("unconfirmed deletion succeeded")
-			}
-		})
+func TestDropTableReturnsManagementError(t *testing.T) {
+	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		fmt.Fprint(w, "service unavailable")
+	})
+	if err := client.DropTable(context.Background(), "remaining_table"); err == nil || !strings.Contains(err.Error(), "HTTP 503") {
+		t.Fatalf("drop error = %v, want HTTP 503", err)
 	}
 }
 

@@ -539,6 +539,9 @@ if present, or sends the request without bearer authentication.
 
 `WithHTTPClient` applies to both API and upload requests.
 
+Data Lake uploads use a single chunk-upload worker to avoid a race in the storage
+SDK. Blob chunk uploads continue to honor `WithMaxConcurrency`.
+
 Azure SDKs retry individual transfer requests. Retrying an entire upload against
 another container additionally requires a seekable source; non-seekable sources
 return an error rather than retrying with partially consumed data.

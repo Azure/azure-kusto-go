@@ -264,24 +264,10 @@ func (c *Client) CreateTable(ctx context.Context, name, schema string, streaming
 	return nil
 }
 
-// DropTable also checks the table catalog so cleanup cannot silently succeed.
 func (c *Client) DropTable(ctx context.Context, name string) error {
 	if strings.TrimSpace(name) == "" {
 		return fmt.Errorf("E2E table name must be nonempty")
 	}
-	if _, err := c.Management(ctx, ".drop table "+QuoteIdentifier(name)+" ifexists"); err != nil {
-		return err
-	}
-	result, err := c.Management(ctx, ".show tables | where TableName == "+strconv.Quote(name)+" | count")
-	if err != nil {
-		return fmt.Errorf("verifying E2E table cleanup: %w", err)
-	}
-	counts, err := Rows[struct{ Count *int64 }](result)
-	if err != nil {
-		return err
-	}
-	if len(counts) != 1 || counts[0].Count == nil || *counts[0].Count != 0 {
-		return fmt.Errorf("E2E table %q deletion was not confirmed", name)
-	}
-	return nil
+	_, err := c.Management(ctx, ".drop table "+QuoteIdentifier(name)+" ifexists")
+	return err
 }

@@ -53,8 +53,9 @@ func (u *ContainerUploaderBase) uploadUsingDataLakeAPI(ctx context.Context, blob
 		return fmt.Errorf("create data lake file: %w", err)
 	}
 	err = client.UploadStream(ctx, stream, &file.UploadStreamOptions{
-		ChunkSize:   ingestoptions.UploadBlockSizeBytes,
-		Concurrency: uint16(u.maxConcurrency),
+		ChunkSize: ingestoptions.UploadBlockSizeBytes,
+		// Avoid the shared byte-counter race in azdatalake's parallel chunk uploads.
+		Concurrency: 1,
 	})
 	if err != nil {
 		return fmt.Errorf("upload to data lake: %w", err)

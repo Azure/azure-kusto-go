@@ -198,6 +198,12 @@ func TestManagedStreamingReplaysPayload(t *testing.T) {
 					uploaded = append(uploaded, data...)
 					w.WriteHeader(http.StatusAccepted)
 				case r.URL.Query().Get("action") == "flush":
+					position, err := strconv.ParseInt(r.URL.Query().Get("position"), 10, 64)
+					if err != nil || position != int64(len(uploaded)) {
+						t.Errorf("flush position = %q, want %d uploaded bytes", r.URL.Query().Get("position"), len(uploaded))
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
 					w.WriteHeader(http.StatusOK)
 				case r.URL.Query().Get("resource") == "file":
 					w.WriteHeader(http.StatusCreated)
