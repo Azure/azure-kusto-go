@@ -28,11 +28,11 @@ type ManagedUploader struct {
 type ManagedUploaderOption func(*managedUploaderConfig)
 
 type managedUploaderConfig struct {
-	maxConcurrency   int
-	configCache      config.ConfigurationCache
-	uploadMethod     ingestoptions.UploadMethod
-	tokenCredential  azcore.TokenCredential
-	httpClient       *http.Client
+	maxConcurrency  int
+	configCache     config.ConfigurationCache
+	uploadMethod    ingestoptions.UploadMethod
+	tokenCredential azcore.TokenCredential
+	httpClient      *http.Client
 }
 
 // WithUploaderMaxConcurrency sets the max upload concurrency.

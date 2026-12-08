@@ -388,7 +388,7 @@ func TestUploadStorageErrorsCycleContainers(t *testing.T) {
 					const payload = "name\nAlice\n"
 					requests := make(chan uploadRequest, 16)
 					var failures atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						dataRequest := method == ingestoptions.UploadMethodStorage || r.URL.Query().Get("action") == "append"
 						if dataRequest && (!recover || strings.HasPrefix(r.URL.Path, "/first/")) {
 							if _, err := io.Copy(io.Discard, r.Body); err != nil {
@@ -399,11 +399,11 @@ func TestUploadStorageErrorsCycleContainers(t *testing.T) {
 							return
 						}
 						recordUpload(t, requests, w, r)
-			}))
-			defer server.Close()
+					}))
+					defer server.Close()
 					u := newTestUploader(t, method, []string{server.URL + "/first", server.URL + "/second"})
 					source := ingestoptions.NewStreamSource(seekableUploadReader{bytes.NewReader([]byte(payload))}, ingestoptions.FormatCSV)
-			blob, err := u.Upload(context.Background(), source)
+					blob, err := u.Upload(context.Background(), source)
 					if !recover {
 						var storageErr *azcore.ResponseError
 						if blob != nil || !errors.As(err, &storageErr) || storageErr.StatusCode != status || failures.Load() != 2 {
@@ -475,10 +475,10 @@ func TestUploadRetryLimitsMatchV1(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
 				blob, err := u.Upload(ctx, source)
-			var responseError *azcore.ResponseError
-			if blob != nil || !errors.As(err, &responseError) || responseError.StatusCode != http.StatusForbidden {
+				var responseError *azcore.ResponseError
+				if blob != nil || !errors.As(err, &responseError) || responseError.StatusCode != http.StatusForbidden {
 					t.Fatalf("last storage error was not preserved: blob=%v err=%v", blob, err)
-			}
+				}
 				if len(calls) != tc.wantAttempts {
 					t.Fatalf("got %d attempts, want %d: %v", len(calls), tc.wantAttempts, calls)
 				}
@@ -581,10 +581,10 @@ func TestUploadHealthDoesNotMixBlobAndOneLake(t *testing.T) {
 				}
 				if untouched.Ranked()[0] != untouched.Get(0) {
 					t.Fatal("selected upload type changed the other type's health or counter")
-			}
-		})
+				}
+			})
+		}
 	}
-}
 }
 
 func TestUploadNonSeekableStorageErrorsAreNotReportedAsSuccess(t *testing.T) {

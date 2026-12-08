@@ -30,14 +30,14 @@ func TestStreamingFailuresDoNotQueueSubsequentCalls(t *testing.T) {
 		t.Run(category.String(), func(t *testing.T) {
 			p := NewDefaultManagedStreamingPolicy()
 			for _, permanent := range []bool{false, true} {
-			p.StreamingErrorCallback(nil, "db", "table", ManagedStreamingRequestFailureDetails{
+				p.StreamingErrorCallback(nil, "db", "table", ManagedStreamingRequestFailureDetails{
 					IsPermanent: permanent, ErrorCategory: category,
-			})
-			if p.ShouldDefaultToQueuedIngestion(nil, "db", "table") {
+				})
+				if p.ShouldDefaultToQueuedIngestion(nil, "db", "table") {
 					t.Fatalf("previous streaming failure bypassed streaming: permanent=%t", permanent)
+				}
 			}
-	}
-	})
+		})
 	}
 }
 

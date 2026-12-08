@@ -55,7 +55,7 @@ func (f *fakeUploader) UploadMany(ctx context.Context, sources []ingestoptions.L
 	return results, nil
 }
 
-func (f *fakeUploader) Close() error                   { return nil }
+func (f *fakeUploader) Close() error { return nil }
 
 // fakeConfigCache implements config.ConfigurationCache for testing.
 type fakeConfigCache struct {
@@ -236,8 +236,8 @@ func TestQueuedIngest_IfNotExists(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name string
-		tags []string
+		name       string
+		tags       []string
 		attachTags bool
 		optionJSON string
 	}{

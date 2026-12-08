@@ -46,7 +46,7 @@ func TestRequestPropertiesValidation_OK(t *testing.T) {
 func TestSynthesizeTags(t *testing.T) {
 	props := &ingestoptions.IngestRequestProperties{
 		Tags:       []string{"custom-tag", "ingest-by:myTag"},
-		DropByTags:   []string{"drop1", "drop-by:drop2"},
+		DropByTags: []string{"drop1", "drop-by:drop2"},
 	}
 	tags := props.SynthesizeTags()
 

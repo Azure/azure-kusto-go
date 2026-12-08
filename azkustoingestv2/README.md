@@ -744,6 +744,10 @@ exhausting streaming retries. The fallback case injects HTTP 503 responses only
 for streaming POSTs; configuration, blob upload, queued submission, and querying
 the ingested rows still use the real service.
 
+Reusable E2E-only helpers in `test/e2ehelpers` handle authentication, table
+creation, verified deletion, and REST management/query calls. They check HTTP,
+service, and partial-query failures without depending on `azkustodata`.
+
 Set `ENGINE_CONNECTION_STRING` to the engine URL and `TEST_DATABASE` to an existing
 test database. Authentication uses Azure CLI by default, or
 `AZURE_CLIENT_ID`/`AZURE_CLIENT_SECRET`/`AZURE_TENANT_ID`, or `KUSTO_ACCESS_TOKEN`.

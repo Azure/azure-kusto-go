@@ -14,8 +14,8 @@ import (
 
 type managedLocalSource struct {
 	ingestoptions.LocalSource
-	prefix    []byte
-	remainder io.Reader
+	prefix      []byte
+	remainder   io.Reader
 	reader      io.ReadCloser
 	raw         *managedSourceReader
 	compression ingestoptions.CompressionType

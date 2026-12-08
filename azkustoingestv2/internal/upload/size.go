@@ -41,10 +41,10 @@ type uploadSourceValidator interface {
 }
 
 type uploadSourceReader struct {
-	reader io.Reader
-	name   string
-	read   int64
-	err    error
+	reader   io.Reader
+	name     string
+	read     int64
+	err      error
 	validate func() error
 }
 
@@ -60,7 +60,7 @@ func (r *uploadSourceReader) Read(p []byte) (int, error) {
 	if r.validate != nil {
 		if validationErr := r.validate(); validationErr != nil {
 			r.err = validationErr
-		return 0, r.err
+			return 0, r.err
 		}
 	}
 	switch {

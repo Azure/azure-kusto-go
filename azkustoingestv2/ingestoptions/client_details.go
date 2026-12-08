@@ -71,7 +71,7 @@ func getUserName() string {
 }
 
 func sdkVersion() string {
-	return fmt.Sprintf("2.0.0-preview;Go %s;%s/%s",
+	return fmt.Sprintf("1.0.0-preview;Go %s;%s/%s",
 		strings.TrimPrefix(runtime.Version(), "go"),
 		runtime.GOOS, runtime.GOARCH)
 }

@@ -91,12 +91,12 @@ const (
 
 // HTTP header names used in Kusto API requests.
 const (
-	HeaderContentType                = "Content-Type"
-	HeaderMSApp                      = "x-ms-app"
-	HeaderMSUser                     = "x-ms-user"
-	HeaderMSClientVersion            = "x-ms-client-version"
-	HeaderMSClientRequestID          = "x-ms-client-request-id"
-	HeaderMSVersion                  = "x-ms-version"
-	HeaderConnection                 = "Connection"
-	HeaderAccept                     = "Accept"
+	HeaderContentType       = "Content-Type"
+	HeaderMSApp             = "x-ms-app"
+	HeaderMSUser            = "x-ms-user"
+	HeaderMSClientVersion   = "x-ms-client-version"
+	HeaderMSClientRequestID = "x-ms-client-request-id"
+	HeaderMSVersion         = "x-ms-version"
+	HeaderConnection        = "Connection"
+	HeaderAccept            = "Accept"
 )

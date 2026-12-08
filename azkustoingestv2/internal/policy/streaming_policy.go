@@ -88,8 +88,8 @@ type ManagedStreamingPolicy interface {
 // DefaultManagedStreamingPolicy is the default policy for managed streaming.
 // Each call selects its ingestion path independently, matching azkustoingest.
 type DefaultManagedStreamingPolicy struct {
-	dataSizeFactor             float64
-	retryPolicy                ingestoptions.IngestRetryPolicy
+	dataSizeFactor float64
+	retryPolicy    ingestoptions.IngestRetryPolicy
 }
 
 // DefaultManagedStreamingPolicyOption configures a DefaultManagedStreamingPolicy.
@@ -108,8 +108,8 @@ func WithPolicyRetryPolicy(v ingestoptions.IngestRetryPolicy) DefaultManagedStre
 // NewDefaultManagedStreamingPolicy creates a new DefaultManagedStreamingPolicy.
 func NewDefaultManagedStreamingPolicy(opts ...DefaultManagedStreamingPolicyOption) *DefaultManagedStreamingPolicy {
 	p := &DefaultManagedStreamingPolicy{
-		dataSizeFactor:             ingestoptions.ManagedStreamingDataSizeFactorDefault,
-		retryPolicy:                ingestoptions.CreateDefaultManagedStreamingRetryPolicy(),
+		dataSizeFactor: ingestoptions.ManagedStreamingDataSizeFactorDefault,
+		retryPolicy:    ingestoptions.CreateDefaultManagedStreamingRetryPolicy(),
 	}
 	for _, opt := range opts {
 		opt(p)

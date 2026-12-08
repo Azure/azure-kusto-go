@@ -25,11 +25,11 @@ import (
 // It uploads local sources to blob storage, then submits them to the DM service.
 type QueuedIngestClient struct {
 	defaults          ingestionDefaults
-	apiClient    *APIClient
-	configCache  config.ConfigurationCache
-	uploader     upload.Uploader
-	ownsUploader bool
-	logger       *slog.Logger
+	apiClient         *APIClient
+	configCache       config.ConfigurationCache
+	uploader          upload.Uploader
+	ownsUploader      bool
+	logger            *slog.Logger
 	submitRetryPolicy ingestoptions.IngestRetryPolicy
 
 	ownsConfigCache bool
@@ -41,11 +41,11 @@ type QueuedIngestClient struct {
 // The supplied configuration cache remains caller-owned.
 func newQueuedIngestClient(apiClient *APIClient, configCache config.ConfigurationCache, uploader upload.Uploader, ownsUploader bool) *QueuedIngestClient {
 	return &QueuedIngestClient{
-		apiClient:    apiClient,
-		configCache:  configCache,
-		uploader:     uploader,
-		ownsUploader: ownsUploader,
-		logger:       slog.Default(),
+		apiClient:         apiClient,
+		configCache:       configCache,
+		uploader:          uploader,
+		ownsUploader:      ownsUploader,
+		logger:            slog.Default(),
 		submitRetryPolicy: defaultQueuedSubmitRetryPolicy(),
 	}
 }

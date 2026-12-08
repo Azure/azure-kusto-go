@@ -152,9 +152,9 @@ func TestIsPermError_UnwrapsWrappedErrors(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name        string
-		err         error
-		expectPerm  bool
+		name       string
+		err        error
+		expectPerm bool
 	}{
 		{
 			"direct_permanent_IngestRequestError",

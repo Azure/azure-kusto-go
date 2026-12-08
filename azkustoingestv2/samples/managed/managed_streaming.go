@@ -124,7 +124,7 @@ func ingestWithBuilder(ctx context.Context, client *azkustoingestv2.ManagedStrea
 		WithIgnoreFirstRecord(true). // Skip header row
 		WithTags([]string{"ingest-by:unique-run-1"}).
 		WithIfNotExists([]string{"unique-run-1"}). // Idempotent ingestion
-		WithDropByTags([]string{"v1.0"}).                          // Tag for later drop-by
+		WithDropByTags([]string{"v1.0"}).          // Tag for later drop-by
 		Build()
 	if err != nil {
 		log.Fatalf("Failed to build properties: %v", err)

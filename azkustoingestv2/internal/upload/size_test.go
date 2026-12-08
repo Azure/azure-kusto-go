@@ -130,7 +130,7 @@ func TestUploadWithoutSizeCap(t *testing.T) {
 			})
 		}
 	}
-	}
+}
 
 func TestUploadSourceReaderPreservesErrors(t *testing.T) {
 	want := errors.New("source read failed")

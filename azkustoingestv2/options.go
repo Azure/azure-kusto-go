@@ -36,8 +36,8 @@ type clientConfig struct {
 	SkipSecurityChecks    bool
 
 	// Uploader options
-	UploadMethod    ingestoptions.UploadMethod
-	MaxConcurrency  int
+	UploadMethod   ingestoptions.UploadMethod
+	MaxConcurrency int
 
 	QueuedSubmitRetryPolicy ingestoptions.IngestRetryPolicy
 
@@ -126,10 +126,10 @@ func WithClientDetails(details *ingestoptions.ClientDetails) ClientOption {
 
 func defaultClientConfig() *clientConfig {
 	return &clientConfig{
-		UploadMethod:          ingestoptions.UploadMethodDefault,
-		MaxConcurrency:        ingestoptions.UploadContainerMaxConcurrency,
+		UploadMethod:            ingestoptions.UploadMethodDefault,
+		MaxConcurrency:          ingestoptions.UploadContainerMaxConcurrency,
 		QueuedSubmitRetryPolicy: defaultQueuedSubmitRetryPolicy(),
-		ConfigRefreshInterval: ingestoptions.DefaultConfigurationRefreshInterval,
+		ConfigRefreshInterval:   ingestoptions.DefaultConfigurationRefreshInterval,
 	}
 }
 
