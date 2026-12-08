@@ -4,7 +4,6 @@
 package policy
 
 import (
-	"sync"
 	"time"
 
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
@@ -69,10 +68,6 @@ type ManagedStreamingRequestSuccessDetails struct {
 
 // ManagedStreamingPolicy controls managed streaming client behavior on errors.
 type ManagedStreamingPolicy interface {
-	// ContinueWhenStreamingIngestionUnavailable returns true if the client should
-	// fall back to queued ingestion when streaming is unavailable.
-	ContinueWhenStreamingIngestionUnavailable() bool
-
 	// RetryPolicy returns the retry policy for streaming attempts.
 	RetryPolicy() ingestoptions.IngestRetryPolicy
 
@@ -90,32 +85,15 @@ type ManagedStreamingPolicy interface {
 	StreamingSuccessCallback(source ingestoptions.IngestionSource, database, table string, details ManagedStreamingRequestSuccessDetails)
 }
 
-// ManagedStreamingErrorState tracks the error state for a table.
-type ManagedStreamingErrorState struct {
-	ResetStateAt time.Time
-	ErrorState   ManagedStreamingErrorCategory
-}
-
 // DefaultManagedStreamingPolicy is the default policy for managed streaming.
-// Transient streaming failures can temporarily route subsequent requests to queued ingestion.
+// Each call selects its ingestion path independently, matching azkustoingest.
 type DefaultManagedStreamingPolicy struct {
-	continueWhenUnavailable    bool
 	dataSizeFactor             float64
 	retryPolicy                ingestoptions.IngestRetryPolicy
-	throttleBackoffPeriod      time.Duration
-	timeUntilResumingStreaming time.Duration
-
-	mu                     sync.RWMutex
-	defaultToQueuedByTable map[string]*ManagedStreamingErrorState
 }
 
 // DefaultManagedStreamingPolicyOption configures a DefaultManagedStreamingPolicy.
 type DefaultManagedStreamingPolicyOption func(*DefaultManagedStreamingPolicy)
-
-// WithContinueWhenUnavailable sets whether to continue with queued when streaming is unavailable.
-func WithContinueWhenUnavailable(v bool) DefaultManagedStreamingPolicyOption {
-	return func(p *DefaultManagedStreamingPolicy) { p.continueWhenUnavailable = v }
-}
 
 // WithPolicyDataSizeFactor sets the data size factor.
 func WithPolicyDataSizeFactor(v float64) DefaultManagedStreamingPolicyOption {
@@ -127,29 +105,16 @@ func WithPolicyRetryPolicy(v ingestoptions.IngestRetryPolicy) DefaultManagedStre
 	return func(p *DefaultManagedStreamingPolicy) { p.retryPolicy = v }
 }
 
-// WithThrottleBackoff sets the throttle backoff period.
-func WithThrottleBackoff(v time.Duration) DefaultManagedStreamingPolicyOption {
-	return func(p *DefaultManagedStreamingPolicy) { p.throttleBackoffPeriod = v }
-}
-
 // NewDefaultManagedStreamingPolicy creates a new DefaultManagedStreamingPolicy.
 func NewDefaultManagedStreamingPolicy(opts ...DefaultManagedStreamingPolicyOption) *DefaultManagedStreamingPolicy {
 	p := &DefaultManagedStreamingPolicy{
-		continueWhenUnavailable:    ingestoptions.ManagedStreamingContinueWhenUnavailableDefault,
 		dataSizeFactor:             ingestoptions.ManagedStreamingDataSizeFactorDefault,
 		retryPolicy:                ingestoptions.CreateDefaultManagedStreamingRetryPolicy(),
-		throttleBackoffPeriod:      ingestoptions.ManagedStreamingThrottleBackoff,
-		timeUntilResumingStreaming: ingestoptions.ManagedStreamingResumeTime,
-		defaultToQueuedByTable:     make(map[string]*ManagedStreamingErrorState),
 	}
 	for _, opt := range opts {
 		opt(p)
 	}
 	return p
-}
-
-func (p *DefaultManagedStreamingPolicy) ContinueWhenStreamingIngestionUnavailable() bool {
-	return p.continueWhenUnavailable
 }
 
 func (p *DefaultManagedStreamingPolicy) RetryPolicy() ingestoptions.IngestRetryPolicy {
@@ -161,62 +126,11 @@ func (p *DefaultManagedStreamingPolicy) DataSizeFactor() float64 {
 }
 
 func (p *DefaultManagedStreamingPolicy) ShouldDefaultToQueuedIngestion(source ingestoptions.IngestionSource, database, table string) bool {
-	key := database + "-" + table
-
-	p.mu.RLock()
-	state, exists := p.defaultToQueuedByTable[key]
-	p.mu.RUnlock()
-
-	if !exists {
-		return false
-	}
-
-	if state.ResetStateAt.After(time.Now()) {
-		// If streaming is off and we're not configured to continue, return false to fail
-		if state.ErrorState == ErrorCategoryStreamingIngestionOff && !p.continueWhenUnavailable {
-			return false
-		}
-		return true
-	}
-
-	// Time expired, remove the entry
-	p.mu.Lock()
-	delete(p.defaultToQueuedByTable, key)
-	p.mu.Unlock()
-
 	return false
 }
 
 func (p *DefaultManagedStreamingPolicy) StreamingErrorCallback(source ingestoptions.IngestionSource, database, table string, details ManagedStreamingRequestFailureDetails) {
-	key := database + "-" + table
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if details.IsPermanent {
-		delete(p.defaultToQueuedByTable, key)
-		return
-	}
-
-	switch details.ErrorCategory {
-	case ErrorCategoryStreamingIngestionOff, ErrorCategoryTableConfigurationPreventsStreaming:
-		p.defaultToQueuedByTable[key] = &ManagedStreamingErrorState{
-			ResetStateAt: time.Now().Add(p.timeUntilResumingStreaming),
-			ErrorState:   details.ErrorCategory,
-		}
-	case ErrorCategoryThrottled:
-		p.defaultToQueuedByTable[key] = &ManagedStreamingErrorState{
-			ResetStateAt: time.Now().Add(p.throttleBackoffPeriod),
-			ErrorState:   details.ErrorCategory,
-		}
-	}
 }
 
 func (p *DefaultManagedStreamingPolicy) StreamingSuccessCallback(source ingestoptions.IngestionSource, database, table string, details ManagedStreamingRequestSuccessDetails) {
-	key := database + "-" + table
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	delete(p.defaultToQueuedByTable, key)
 }

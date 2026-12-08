@@ -30,8 +30,15 @@ type oneAPIErrorEnvelope struct {
 // ParseErrorResponse parses a non-success HTTP response into an IngestError and closes its body.
 // It attempts to parse OneAPI-style error JSON; if that fails, it uses the raw body.
 func ParseErrorResponse(resp *http.Response) error {
+	err, _ := ParseErrorResponseWithServiceError(resp)
+	return err
+}
+
+// ParseErrorResponseWithServiceError also returns the service metadata, so callers
+// can distinguish an explicit @permanent flag from an HTTP-status-based default.
+func ParseErrorResponseWithServiceError(resp *http.Response) (error, *OneAPIError) {
 	if resp == nil {
-		return ingestoptions.NewIngestError("nil response", nil, true)
+		return ingestoptions.NewIngestError("nil response", nil, true), nil
 	}
 	defer resp.Body.Close()
 
@@ -42,13 +49,13 @@ func ParseErrorResponse(resp *http.Response) error {
 			err, isPermanentHTTPStatus(resp.StatusCode),
 		)
 		ingestErr.HTTPStatusCode = resp.StatusCode
-		return ingestErr
+		return ingestErr, nil
 	}
 
 	// Try to parse as OneAPI error
 	var envelope oneAPIErrorEnvelope
 	if json.Unmarshal(body, &envelope) == nil && envelope.Error != nil {
-		return oneAPIToIngestError(resp.StatusCode, envelope.Error)
+		return oneAPIToIngestError(resp.StatusCode, envelope.Error), envelope.Error
 	}
 
 	// Fallback: raw body
@@ -57,7 +64,7 @@ func ParseErrorResponse(resp *http.Response) error {
 		nil, isPermanentHTTPStatus(resp.StatusCode),
 	)
 	ingestErr.HTTPStatusCode = resp.StatusCode
-	return ingestErr
+	return ingestErr, nil
 }
 
 // oneAPIToIngestError converts a OneAPI error into the appropriate IngestError type.

@@ -29,19 +29,6 @@ func TestManagedStreamingPolicy_ErrorCallback_StreamingOff(t *testing.T) {
 	}
 }
 
-func TestManagedStreamingPolicy_ErrorCallback_StreamingOff_WithContinue(t *testing.T) {
-	p := policy.NewDefaultManagedStreamingPolicy(policy.WithContinueWhenUnavailable(true))
-
-	p.StreamingErrorCallback(nil, "testdb", "testtable", policy.ManagedStreamingRequestFailureDetails{
-		IsPermanent:   true,
-		ErrorCategory: policy.ErrorCategoryStreamingIngestionOff,
-	})
-
-	if p.ShouldDefaultToQueuedIngestion(nil, "testdb", "testtable") {
-		t.Error("permanent streaming-off errors must not default to queued even with continue enabled")
-	}
-}
-
 func TestManagedStreamingPolicy_ErrorCallback_TableConfig(t *testing.T) {
 	p := policy.NewDefaultManagedStreamingPolicy()
 
@@ -63,25 +50,24 @@ func TestManagedStreamingPolicy_ErrorCallback_Throttled(t *testing.T) {
 		ErrorCategory: policy.ErrorCategoryThrottled,
 	})
 
-	if !p.ShouldDefaultToQueuedIngestion(nil, "testdb", "testtable") {
-		t.Error("should default to queued after throttle")
+	if p.ShouldDefaultToQueuedIngestion(nil, "testdb", "testtable") {
+		t.Error("transient throttling must not cause subsequent calls to bypass streaming")
 	}
 }
 
 func TestManagedStreamingPolicy_SuccessClears(t *testing.T) {
 	p := policy.NewDefaultManagedStreamingPolicy()
 
-	// Set error state
+	// Report a transient failure followed by a successful streaming attempt.
 	p.StreamingErrorCallback(nil, "testdb", "testtable", policy.ManagedStreamingRequestFailureDetails{
 		IsPermanent:   false,
 		ErrorCategory: policy.ErrorCategoryTableConfigurationPreventsStreaming,
 	})
 
-	// Clear via success
 	p.StreamingSuccessCallback(nil, "testdb", "testtable", policy.ManagedStreamingRequestSuccessDetails{})
 
 	if p.ShouldDefaultToQueuedIngestion(nil, "testdb", "testtable") {
-		t.Error("success callback should clear error state")
+		t.Error("subsequent calls should remain eligible for streaming")
 	}
 }
 
@@ -93,9 +79,9 @@ func TestManagedStreamingPolicy_DifferentTables(t *testing.T) {
 		ErrorCategory: policy.ErrorCategoryTableConfigurationPreventsStreaming,
 	})
 
-	// table2 should not be affected
+	// A failure must not change routing for another table either.
 	if p.ShouldDefaultToQueuedIngestion(nil, "testdb", "table2") {
-		t.Error("error state should be per-table")
+		t.Error("a failure must not change another table's routing")
 	}
 }
 

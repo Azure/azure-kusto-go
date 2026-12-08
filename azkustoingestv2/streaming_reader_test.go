@@ -35,7 +35,7 @@ func (r *requestDrivenReader) Read(p []byte) (int, error) {
 
 func TestStreamingNilReaderReturnsError(t *testing.T) {
 	client := NewStreamingIngestClient(nil)
-	result, err := client.Ingest(context.Background(), "db", "table",
+	result, err := client.ingestSource(context.Background(), "db", "table",
 		ingestoptions.NewStreamSource(nil, ingestoptions.FormatCSV), nil)
 	var clientErr *ingestoptions.IngestClientError
 	if result != nil || !errors.As(err, &clientErr) || !clientErr.IsPermanent {
@@ -58,7 +58,7 @@ func TestStreamingRequestDrivenReader(t *testing.T) {
 
 					var started atomic.Bool
 					reader := &requestDrivenReader{started: &started, input: input}
-					stream := &mockE2EStream{Reader: reader}
+					stream := &trackedTestStream{Reader: reader}
 					source := ingestoptions.NewStreamSource(stream, format, ingestoptions.WithLeaveOpen(leaveOpen))
 					t.Cleanup(func() { _ = stream.Close() })
 					var body io.ReadCloser
@@ -126,7 +126,7 @@ func TestStreamingRequestDrivenReader(t *testing.T) {
 					if scenario == "cancellation" {
 						cancel()
 					}
-					result, err := client.Ingest(ctx, "db", "table", source, nil)
+					result, err := client.ingestSource(ctx, "db", "table", source, nil)
 					switch scenario {
 					case "success":
 						if err != nil || result == nil || result.Kind != ingestoptions.IngestKindStreaming {

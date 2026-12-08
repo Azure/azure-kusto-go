@@ -12,14 +12,12 @@ import (
 	"io"
 	"log/slog"
 	"sync"
-	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/config"
-	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/httpclient"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/resources"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/validation"
 )
@@ -33,51 +31,37 @@ type Uploader interface {
 
 	// UploadMany uploads multiple local sources to blob storage.
 	UploadMany(ctx context.Context, sources []ingestoptions.LocalSource) (*ingestoptions.UploadResults, error)
-
-	// SetIgnoreSizeLimit sets whether to ignore the max data size during upload.
-	SetIgnoreSizeLimit(ignore bool)
 }
 
 // selectContainersFunc is the function type for selecting containers.
 type selectContainersFunc func(ctx context.Context, method ingestoptions.UploadMethod) (*resources.RoundRobinContainerList, error)
 
+const maxUploadAttempts = 3
+
 // ContainerUploaderBase provides common upload functionality with retry and container cycling.
 type ContainerUploaderBase struct {
-	retryPolicy      ingestoptions.IngestRetryPolicy
 	maxConcurrency   int
-	maxDataSize      int64
 	configCache      config.ConfigurationCache
 	uploadMethod     ingestoptions.UploadMethod
-	ignoreSizeLimit  bool
 	selectContainers selectContainersFunc
 	tokenCredential  azcore.TokenCredential
 	clientOptions    policy.ClientOptions
-	s2sTokenProvider httpclient.S2STokenProvider
-	s2sAccessContext string
 
 	logger *slog.Logger
 }
 
 // NewContainerUploaderBase creates a new ContainerUploaderBase.
 func NewContainerUploaderBase(
-	retryPolicy ingestoptions.IngestRetryPolicy,
 	maxConcurrency int,
-	maxDataSize int64,
 	configCache config.ConfigurationCache,
 	uploadMethod ingestoptions.UploadMethod,
 ) *ContainerUploaderBase {
 	return &ContainerUploaderBase{
-		retryPolicy:    retryPolicy,
 		maxConcurrency: maxConcurrency,
-		maxDataSize:    maxDataSize,
 		configCache:    configCache,
 		uploadMethod:   uploadMethod,
 		logger:         slog.Default(),
 	}
-}
-
-func (u *ContainerUploaderBase) SetIgnoreSizeLimit(ignore bool) {
-	u.ignoreSizeLimit = ignore
 }
 
 // Upload uploads a single local source with retry and container cycling.
@@ -96,6 +80,12 @@ func (u *ContainerUploaderBase) Upload(ctx context.Context, source ingestoptions
 	}
 
 	name := source.GenerateBlobName()
+	validator, validatesSource := source.(uploadSourceValidator)
+	if validatesSource {
+		if err := validator.ValidateUploadSource(); err != nil {
+			return nil, err
+		}
+	}
 
 	size, err := remainingUploadSize(stream)
 	if err != nil {
@@ -103,12 +93,6 @@ func (u *ContainerUploaderBase) Upload(ctx context.Context, source ingestoptions
 	}
 	if size == 0 {
 		return nil, ingestoptions.NewUploadFailedError(ingestoptions.UploadErrorSourceIsEmpty, source.Name(), nil)
-	}
-	if !u.ignoreSizeLimit && size >= 0 && size > u.maxDataSize {
-		return nil, ingestoptions.NewUploadFailedError(
-			ingestoptions.UploadErrorSourceSizeLimitExceed, source.Name(),
-			fmt.Errorf("size %d exceeds max %d", size, u.maxDataSize),
-		)
 	}
 
 	// Get containers
@@ -195,29 +179,19 @@ func (u *ContainerUploaderBase) uploadWithRetries(
 ) (*ingestoptions.BlobSource, error) {
 	var lastErr error
 	seeker, seekable := stream.(io.Seeker)
-	var startOffset int64
-	if seekable {
-		var err error
-		startOffset, err = seeker.Seek(0, io.SeekCurrent)
-		if err != nil {
-			return nil, fmt.Errorf("get upload stream position: %w", err)
-		}
-	}
+	destinations := containers.Ranked()
+	attemptLimit := min(len(destinations), maxUploadAttempts)
 
-	for attempt := 0; u.retryPolicy.ShouldRetry(attempt); attempt++ {
+	for attempt := 0; attempt < attemptLimit; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		if attempt > 0 {
-			if _, err := seeker.Seek(startOffset, io.SeekStart); err != nil {
+			if _, err := seeker.Seek(0, io.SeekStart); err != nil {
 				return nil, fmt.Errorf("rewind upload stream: %w", errors.Join(lastErr, err))
 			}
 		}
-		container := containers.Next()
-		if container == nil {
-			lastErr = ingestoptions.NewIngestClientError("no containers available", nil, true)
-			break
-		}
+		container := destinations[attempt]
 
 		blobPath := container.BuildBlobPath(name, compression)
 		u.logger.Debug("uploading to container",
@@ -226,8 +200,11 @@ func (u *ContainerUploaderBase) uploadWithRetries(
 			"blob", name,
 		)
 
-		checked := &uploadSizeReader{
-			reader: stream, name: source.Name(), max: u.maxDataSize, ignore: u.ignoreSizeLimit,
+		checked := &uploadSourceReader{
+			reader: stream, name: source.Name(),
+		}
+		if validator, ok := source.(uploadSourceValidator); ok {
+			checked.validate = validator.ValidateUploadSource
 		}
 		buffered := bufio.NewReader(checked)
 		_, err := buffered.Peek(1)
@@ -246,34 +223,29 @@ func (u *ContainerUploaderBase) uploadWithRetries(
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
+			if checked.err != nil {
+				return nil, checked.err
+			}
 			var uploadError *ingestoptions.UploadFailedError
 			if errors.As(err, &uploadError) && uploadError.IsPermanent {
 				return nil, err
-			}
-			var responseError *azcore.ResponseError
-			if errors.As(err, &responseError) && responseError.StatusCode >= 400 && responseError.StatusCode < 500 {
-				return nil, ingestoptions.NewIngestError(fmt.Sprintf("storage rejected the upload: %v", err), err, true)
 			}
 			var clientError *ingestoptions.IngestClientError
 			if errors.As(err, &clientError) && clientError.IsPermanent {
 				return nil, err
 			}
-			if !u.retryPolicy.ShouldRetry(attempt + 1) {
+			containers.ReportResult(container, false)
+			if attempt+1 >= attemptLimit {
 				break
 			}
 			if !seekable {
 				return nil, ingestoptions.NewIngestClientError("cannot retry upload of a non-seekable stream", err, true)
 			}
 
-			delay := u.retryPolicy.GetDelay(attempt)
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(delay):
-			}
 			continue
 		}
 
+		containers.ReportResult(container, true)
 		blobSrc, err := ingestoptions.NewBlobSource(blobPath, format,
 			ingestoptions.WithBlobCompression(compression),
 			ingestoptions.WithBlobSourceID(source.SourceID()),

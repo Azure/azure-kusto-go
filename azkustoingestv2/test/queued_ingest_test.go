@@ -55,7 +55,6 @@ func (f *fakeUploader) UploadMany(ctx context.Context, sources []ingestoptions.L
 	return results, nil
 }
 
-func (f *fakeUploader) SetIgnoreSizeLimit(ignore bool) {}
 func (f *fakeUploader) Close() error                   { return nil }
 
 // fakeConfigCache implements config.ConfigurationCache for testing.
@@ -109,8 +108,7 @@ func TestQueuedIngest_BlobSource_PostsCorrectPayload(t *testing.T) {
 		Format:              ingestoptions.FormatCSV,
 		IgnoreFirstRecord:   true,
 		SkipBatching:        true,
-		Tags:                []string{"env:test"},
-		IngestByTags:        []string{"batch-1"},
+		Tags:                []string{"env:test", "ingest-by:batch-1"},
 		DropByTags:          []string{"old-data"},
 		IngestionMappingRef: "CSVMapping",
 		IngestionMapping: []ingestoptions.ColumnMapping{{
@@ -120,8 +118,8 @@ func TestQueuedIngest_BlobSource_PostsCorrectPayload(t *testing.T) {
 		}},
 	}
 
-	resp, err := client.IngestBlobs(context.Background(), "testdb", "testtable",
-		[]*ingestoptions.BlobSource{blob, unknownSizeBlob}, props)
+	resp, err := client.IngestBlobs(context.Background(),
+		[]*ingestoptions.BlobSource{blob, unknownSizeBlob}, azkustoingestv2.Database("testdb"), azkustoingestv2.Table("testtable"), azkustoingestv2.RequestProperties(props))
 	if err != nil {
 		t.Fatalf("IngestBlobs failed: %v", err)
 	}
@@ -234,17 +232,24 @@ func TestQueuedIngest_BlobSource_PostsCorrectPayload(t *testing.T) {
 	}
 }
 
-func TestQueuedIngest_IngestIfNotExists(t *testing.T) {
+func TestQueuedIngest_IfNotExists(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
 		name string
 		tags []string
+		attachTags bool
+		optionJSON string
 	}{
-		{"nil", nil},
-		{"empty", []string{}},
-		{"single", []string{"ingest-by:batch-42"}},
-		{"multiple", []string{"ingest-by:batch-42", "ingest-by:batch-43"}},
+		{"nil", nil, false, ""},
+		{"empty", []string{}, false, ""},
+		{"single", []string{"batch-42"}, false, ""},
+		{"multiple", []string{"batch-42", "batch-43"}, false, ""},
+		{"explicit-extent-tags", []string{"batch-42"}, true, ""},
+		{"file-option-empty", []string{}, false, `[]`},
+		{"file-option-single", []string{"batch-42"}, false, ` [ "batch-42" ] `},
+		{"file-option-multiple", []string{"batch-42", `batch-"43"`}, false, `["batch-42","batch-\"43\""]`},
+		{"file-option-extent-tags", []string{"batch-42"}, true, `["batch-42"]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var capturedBody []byte
@@ -264,14 +269,29 @@ func TestQueuedIngest_IngestIfNotExists(t *testing.T) {
 			defer srv.Close()
 
 			props, err := ingestoptions.NewIngestRequestPropertiesBuilder().
-				WithIngestIfNotExists(tc.tags).
+				WithIfNotExists(tc.tags).
 				Build()
 			if err != nil {
 				t.Fatal(err)
 			}
+			if tc.attachTags {
+				props = &ingestoptions.IngestRequestProperties{
+					IfNotExists: tc.tags,
+					Tags:        []string{"ingest-by:batch-42"},
+				}
+			}
 			client := newTestQueuedClient(t, srv.URL, "token")
 			source := mustBlobSource(t, "https://storage/data.csv", ingestoptions.FormatCSV)
-			if _, err := client.Ingest(context.Background(), "db", "table", source, props); err != nil {
+			if tc.optionJSON != "" {
+				_, err = client.FromFile(t.Context(), source.BlobPath(),
+					azkustoingestv2.Database("db"), azkustoingestv2.Table("table"),
+					azkustoingestv2.FileFormat(azkustoingestv2.CSV),
+					azkustoingestv2.IfNotExists(tc.optionJSON),
+					azkustoingestv2.Tags(props.Tags))
+			} else {
+				_, err = ingestTestSource(client, context.Background(), "db", "table", source, props)
+			}
+			if err != nil {
 				t.Fatalf("ingest failed: %v", err)
 			}
 			var request struct {
@@ -279,6 +299,9 @@ func TestQueuedIngest_IngestIfNotExists(t *testing.T) {
 			}
 			if err := json.Unmarshal(capturedBody, &request); err != nil {
 				t.Fatalf("decoding queued request: %v", err)
+			}
+			if _, present := request.Properties["ifNotExists"]; present {
+				t.Fatal("public IfNotExists name must not replace the DM ingestIfNotExists property")
 			}
 			value, present := request.Properties["ingestIfNotExists"]
 			if len(tc.tags) == 0 {
@@ -294,7 +317,13 @@ func TestQueuedIngest_IngestIfNotExists(t *testing.T) {
 			if !slices.Equal(tags, tc.tags) {
 				t.Fatalf("tags changed: got %v, want %v", tags, tc.tags)
 			}
-			if _, present := request.Properties["tags"]; present {
+			extentTags, present := request.Properties["tags"]
+			if tc.attachTags {
+				var got []string
+				if err := json.Unmarshal(extentTags, &got); err != nil || !slices.Equal(got, props.Tags) {
+					t.Fatalf("explicit ingest-by tags changed: tags=%s err=%v", extentTags, err)
+				}
+			} else if present {
 				t.Fatal("ingestIfNotExists must not implicitly attach extent tags")
 			}
 		})
@@ -313,12 +342,21 @@ func TestQueuedIngest_ValidationPolicy(t *testing.T) {
 			for _, tc := range []struct {
 				name   string
 				policy *ingestoptions.ValidationPolicy
+				want   string
 			}{
-				{"omitted", nil},
-				{"configured", &ingestoptions.ValidationPolicy{
-					ValidationOptions:      "SameNumberOfFields",
-					ValidationImplications: "FailIngestion",
-				}},
+				{"omitted", nil, ""},
+				{"same-number-of-fields", &ingestoptions.ValidationPolicy{
+					ValidationOptions:      ingestoptions.SameNumberOfFields,
+					ValidationImplications: ingestoptions.FailIngestion,
+				}, `{"ValidationOptions":1,"ValidationImplications":0}`},
+				{"ignore-non-double-quoted-fields", &ingestoptions.ValidationPolicy{
+					ValidationOptions:      ingestoptions.IgnoreNonDoubleQuotedFields,
+					ValidationImplications: ingestoptions.IgnoreFailures,
+				}, `{"ValidationOptions":2,"ValidationImplications":1}`},
+				{"zero-values", &ingestoptions.ValidationPolicy{
+					ValidationOptions:      ingestoptions.VOUnknown,
+					ValidationImplications: ingestoptions.FailIngestion,
+				}, `{"ValidationOptions":0,"ValidationImplications":0}`},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					var capturedBody []byte
@@ -350,7 +388,7 @@ func TestQueuedIngest_ValidationPolicy(t *testing.T) {
 					}
 
 					source := mustBlobSource(t, "https://storage/data.csv", ingestoptions.FormatCSV)
-					response, err := client.Ingest(context.Background(), "db", "table", source,
+					response, err := ingestTestSource(client, context.Background(), "db", "table", source,
 						&ingestoptions.IngestRequestProperties{ValidationPolicy: tc.policy})
 					if err != nil {
 						t.Fatalf("ingest failed: %v", err)
@@ -379,12 +417,8 @@ func TestQueuedIngest_ValidationPolicy(t *testing.T) {
 					if err := json.Unmarshal(value, &encoded); err != nil {
 						t.Fatalf("validationPolicy must be a JSON string: %v", err)
 					}
-					var policy ingestoptions.ValidationPolicy
-					if err := json.Unmarshal([]byte(encoded), &policy); err != nil {
-						t.Fatalf("validationPolicy must contain JSON: %v", err)
-					}
-					if policy != *tc.policy {
-						t.Fatalf("validation policy changed: got %+v, want %+v", policy, *tc.policy)
+					if encoded != tc.want {
+						t.Fatalf("validation policy JSON = %s, want %s", encoded, tc.want)
 					}
 				})
 			}
@@ -396,8 +430,8 @@ func TestQueuedIngest_ValidationPolicy(t *testing.T) {
 func TestQueuedIngest_BlobValidation_EmptyList(t *testing.T) {
 	t.Parallel()
 	client := &azkustoingestv2.QueuedIngestClient{}
-	_, err := client.IngestBlobs(context.Background(), "db", "table",
-		[]*ingestoptions.BlobSource{}, nil)
+	_, err := client.IngestBlobs(context.Background(),
+		[]*ingestoptions.BlobSource{}, azkustoingestv2.Database("db"), azkustoingestv2.Table("table"), azkustoingestv2.RequestProperties(nil))
 	if err == nil {
 		t.Fatal("expected error for empty sources list")
 	}
@@ -423,9 +457,9 @@ func TestQueuedIngest_BlobValidation_FormatMismatch(t *testing.T) {
 		mustBlobSource(t, "https://storage/b.json", ingestoptions.FormatJSON),
 	}
 
-	_, err := client.IngestBlobs(context.Background(), "db", "table", blobs, &ingestoptions.IngestRequestProperties{
+	_, err := client.IngestBlobs(context.Background(), blobs, azkustoingestv2.Database("db"), azkustoingestv2.Table("table"), azkustoingestv2.RequestProperties(&ingestoptions.IngestRequestProperties{
 		Format: ingestoptions.FormatCSV,
-	})
+	}))
 	if err == nil {
 		t.Fatal("expected error for format mismatch")
 	}
@@ -450,9 +484,9 @@ func TestQueuedIngest_BlobValidation_DuplicateURLs(t *testing.T) {
 		mustBlobSource(t, "https://storage/data.csv?sas=B", ingestoptions.FormatCSV),
 	}
 
-	_, err := client.IngestBlobs(context.Background(), "db", "table", blobs, &ingestoptions.IngestRequestProperties{
+	_, err := client.IngestBlobs(context.Background(), blobs, azkustoingestv2.Database("db"), azkustoingestv2.Table("table"), azkustoingestv2.RequestProperties(&ingestoptions.IngestRequestProperties{
 		Format: ingestoptions.FormatCSV,
-	})
+	}))
 	if err == nil {
 		t.Fatal("expected error for duplicate URLs")
 	}
@@ -482,8 +516,8 @@ func TestQueuedIngest_ServerError_ParsesOneAPI(t *testing.T) {
 	client := newTestQueuedClient(t, srv.URL, "token")
 
 	blob := mustBlobSource(t, "https://storage/bad.csv", ingestoptions.FormatCSV)
-	_, err := client.IngestBlobs(context.Background(), "db", "table",
-		[]*ingestoptions.BlobSource{blob}, &ingestoptions.IngestRequestProperties{Format: ingestoptions.FormatCSV})
+	_, err := client.IngestBlobs(context.Background(),
+		[]*ingestoptions.BlobSource{blob}, azkustoingestv2.Database("db"), azkustoingestv2.Table("table"), azkustoingestv2.RequestProperties(&ingestoptions.IngestRequestProperties{Format: ingestoptions.FormatCSV}))
 
 	if err == nil {
 		t.Fatal("expected error for 400 response")
@@ -512,8 +546,8 @@ func TestQueuedIngest_ServerError_404IsNonPermanent(t *testing.T) {
 	client := newTestQueuedClient(t, srv.URL, "token")
 
 	blob := mustBlobSource(t, "https://storage/data.csv", ingestoptions.FormatCSV)
-	_, err := client.IngestBlobs(context.Background(), "db", "table",
-		[]*ingestoptions.BlobSource{blob}, &ingestoptions.IngestRequestProperties{Format: ingestoptions.FormatCSV})
+	_, err := client.IngestBlobs(context.Background(),
+		[]*ingestoptions.BlobSource{blob}, azkustoingestv2.Database("db"), azkustoingestv2.Table("table"), azkustoingestv2.RequestProperties(&ingestoptions.IngestRequestProperties{Format: ingestoptions.FormatCSV}))
 
 	if err == nil {
 		t.Fatal("expected error for 404 response")
@@ -645,8 +679,8 @@ func TestQueuedIngest_Headers_AreSet(t *testing.T) {
 	client := newTestQueuedClient(t, srv.URL, "token")
 
 	blob := mustBlobSource(t, "https://storage/data.csv", ingestoptions.FormatCSV)
-	_, _ = client.IngestBlobs(context.Background(), "db", "tbl",
-		[]*ingestoptions.BlobSource{blob}, &ingestoptions.IngestRequestProperties{Format: ingestoptions.FormatCSV})
+	_, _ = client.IngestBlobs(context.Background(),
+		[]*ingestoptions.BlobSource{blob}, azkustoingestv2.Database("db"), azkustoingestv2.Table("tbl"), azkustoingestv2.RequestProperties(&ingestoptions.IngestRequestProperties{Format: ingestoptions.FormatCSV}))
 
 	requiredHeaders := []string{
 		"Authorization",

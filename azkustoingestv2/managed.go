@@ -26,6 +26,7 @@ import (
 // When streaming fails with transient errors, the client retries before falling back.
 // Permanent streaming errors are returned without queued fallback.
 type ManagedStreamingIngestClient struct {
+	defaults        ingestionDefaults
 	streamingClient *StreamingIngestClient
 	queuedClient    *QueuedIngestClient
 	policy          policy.ManagedStreamingPolicy
@@ -49,14 +50,10 @@ func newManagedStreamingIngestClient(
 	}
 }
 
-// Ingest ingests data, choosing between streaming and queued based on policy.
-func (c *ManagedStreamingIngestClient) Ingest(ctx context.Context, database, table string, source ingestoptions.IngestionSource, props *ingestoptions.IngestRequestProperties) (*ingestoptions.ExtendedIngestResponse, error) {
+func (c *ManagedStreamingIngestClient) ingestSource(ctx context.Context, database, table string, source ingestoptions.IngestionSource, props *ingestoptions.IngestRequestProperties) (*ingestoptions.ExtendedIngestResponse, error) {
 	defer closeIngestionSource(source, c.logger)
-	if database == "" {
-		return nil, ingestoptions.NewIngestRequestError("database cannot be empty", nil, true)
-	}
-	if table == "" {
-		return nil, ingestoptions.NewIngestRequestError("table cannot be empty", nil, true)
+	if err := validateDestination(database, table); err != nil {
+		return nil, err
 	}
 	if err := validateIngestionSource(source); err != nil {
 		return nil, err
@@ -75,14 +72,34 @@ func (c *ManagedStreamingIngestClient) Ingest(ctx context.Context, database, tab
 }
 
 func (c *ManagedStreamingIngestClient) ingestBlob(ctx context.Context, source *ingestoptions.BlobSource, database, table string, props *ingestoptions.IngestRequestProperties) (*ingestoptions.ExtendedIngestResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if c.shouldUseQueuedByPolicy(source, database, table) {
+		return c.invokeQueued(ctx, database, table, source, props)
+	}
+	size := source.BlobExactSize
+	if size == 0 {
+		var err error
+		size, err = fetchManagedBlobSize(ctx, source.BlobPath(), c.queuedClient.apiClient.baseClient.HTTPClient())
+		if err != nil {
+			return nil, fmt.Errorf("failed to fetch blob size: %w", err)
+		}
+	}
+	estimatedSize := size
+	switch source.CompressionType() {
+	case ingestoptions.CompressionGZip, ingestoptions.CompressionZip:
+	default:
+		estimatedSize /= estimatedBlobCompressionFactor
+	}
+	if c.shouldUseQueuedBySize(estimatedSize) {
 		return c.invokeQueued(ctx, database, table, source, props)
 	}
 	return c.invokeStreamingWithFallback(ctx, source, database, table, props)
 }
 
 func (c *ManagedStreamingIngestClient) ingestLocal(ctx context.Context, source ingestoptions.LocalSource, database, table string, props *ingestoptions.IngestRequestProperties) (*ingestoptions.ExtendedIngestResponse, error) {
-	if c.shouldUseQueuedBySize(source.Size()) || c.shouldUseQueuedByPolicy(source, database, table) {
+	if c.shouldUseQueuedByPolicy(source, database, table) {
 		return c.invokeQueued(ctx, database, table, source, props)
 	}
 	return c.invokeStreamingWithFallback(ctx, source, database, table, props)
@@ -108,10 +125,14 @@ func (c *ManagedStreamingIngestClient) invokeStreamingWithFallback(ctx context.C
 	originalSource := source
 	if local, ok := source.(ingestoptions.LocalSource); ok {
 		props = normalizeIngestProperties(source, props)
+		if local.Format() != props.Format {
+			local = formattedLocalSource{LocalSource: local, format: props.Format}
+		}
 		prepared, useQueued, err := c.prepareLocalSource(ctx, local)
 		if err != nil {
 			return nil, err
 		}
+		defer prepared.close()
 		source = prepared
 		if useQueued {
 			return c.invokeQueued(ctx, database, table, source, props)
@@ -180,7 +201,7 @@ func (c *ManagedStreamingIngestClient) invokeStreamingWithFallback(ctx context.C
 }
 
 func (c *ManagedStreamingIngestClient) invokeQueued(ctx context.Context, database, table string, source ingestoptions.IngestionSource, props *ingestoptions.IngestRequestProperties) (*ingestoptions.ExtendedIngestResponse, error) {
-	return c.queuedClient.Ingest(ctx, database, table, source, props)
+	return c.queuedClient.ingestSource(ctx, database, table, source, props)
 }
 
 // GetOperationSummary delegates to the appropriate client based on IngestKind.

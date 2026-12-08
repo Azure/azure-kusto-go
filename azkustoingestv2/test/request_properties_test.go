@@ -45,8 +45,7 @@ func TestRequestPropertiesValidation_OK(t *testing.T) {
 
 func TestSynthesizeTags(t *testing.T) {
 	props := &ingestoptions.IngestRequestProperties{
-		Tags:         []string{"custom-tag"},
-		IngestByTags: []string{"myTag"},
+		Tags:       []string{"custom-tag", "ingest-by:myTag"},
 		DropByTags:   []string{"drop1", "drop-by:drop2"},
 	}
 	tags := props.SynthesizeTags()
@@ -126,9 +125,8 @@ func TestBuilderSuccess(t *testing.T) {
 		WithFormat(ingestoptions.FormatJSON).
 		WithMappingRef("myMapping").
 		WithTracking(true).
-		WithTags([]string{"tag1"}).
+		WithTags([]string{"tag1", "ingest-by:it1"}).
 		WithDropByTags([]string{"dt1"}).
-		WithIngestByTags([]string{"it1"}).
 		WithZipPattern("*.csv").
 		WithExtendSchema(true).
 		Build()

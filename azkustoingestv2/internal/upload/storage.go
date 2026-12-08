@@ -7,16 +7,12 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net/http"
 	"net/url"
-	"strings"
 
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azdatalake/file"
 
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
-	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/httpclient"
 )
 
 func (u *ContainerUploaderBase) uploadUsingBlobAPI(ctx context.Context, blobPath string, stream io.Reader) error {
@@ -37,14 +33,7 @@ func (u *ContainerUploaderBase) uploadUsingBlobAPI(ctx context.Context, blobPath
 }
 
 func (u *ContainerUploaderBase) uploadUsingDataLakeAPI(ctx context.Context, blobPath string, stream io.Reader) error {
-	clientOptions := u.clientOptions
-	if u.s2sTokenProvider != nil {
-		clientOptions.PerRetryPolicies = append(
-			append([]policy.Policy(nil), clientOptions.PerRetryPolicies...),
-			&fabricPrivateLinkPolicy{provider: u.s2sTokenProvider, accessContext: u.s2sAccessContext},
-		)
-	}
-	options := &file.ClientOptions{ClientOptions: clientOptions}
+	options := &file.ClientOptions{ClientOptions: u.clientOptions}
 	var client *file.Client
 	var err error
 	if u.tokenCredential != nil {
@@ -71,22 +60,4 @@ func (u *ContainerUploaderBase) uploadUsingDataLakeAPI(ctx context.Context, blob
 		return fmt.Errorf("upload to data lake: %w", err)
 	}
 	return nil
-}
-
-type fabricPrivateLinkPolicy struct {
-	provider      httpclient.S2STokenProvider
-	accessContext string
-}
-
-func (p *fabricPrivateLinkPolicy) Do(req *policy.Request) (*http.Response, error) {
-	token, err := p.provider(req.Raw().Context())
-	if err != nil {
-		return nil, fmt.Errorf("get Fabric Private Link S2S token: %w", err)
-	}
-	if token == nil || strings.TrimSpace(token.Token) == "" || strings.TrimSpace(token.Scheme) == "" {
-		return nil, fmt.Errorf("Fabric Private Link S2S provider returned an empty token or scheme")
-	}
-	req.Raw().Header.Set(ingestoptions.HeaderMSS2SActorAuthorization, token.ToHeaderValue())
-	req.Raw().Header.Set(ingestoptions.HeaderMSFabricS2SAccessContext, p.accessContext)
-	return req.Next()
 }

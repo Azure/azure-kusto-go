@@ -18,7 +18,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"strings"
@@ -72,15 +71,9 @@ func ingestSmallData(ctx context.Context, client *azkustoingestv2.ManagedStreami
 	// Small CSV data — will be streamed directly to engine
 	csvData := "2024-01-15T10:30:00Z,abc-123,v1.0,Hello World,user1\n"
 
-	source := ingestoptions.NewStreamSource(
-		io.NopCloser(strings.NewReader(csvData)),
-		ingestoptions.FormatCSV,
-	)
-	defer source.Close()
-
-	props := &ingestoptions.IngestRequestProperties{Format: ingestoptions.FormatCSV}
-
-	resp, err := client.Ingest(ctx, database, table, source, props)
+	resp, err := client.FromReader(ctx, strings.NewReader(csvData),
+		azkustoingestv2.Database(database), azkustoingestv2.Table(table),
+		azkustoingestv2.FileFormat(azkustoingestv2.CSV))
 	if err != nil {
 		log.Fatalf("Small data ingestion failed: %v", err)
 	}
@@ -89,20 +82,14 @@ func ingestSmallData(ctx context.Context, client *azkustoingestv2.ManagedStreami
 }
 
 func ingestLargeData(ctx context.Context, client *azkustoingestv2.ManagedStreamingIngestClient, database, table string) {
-	// Generate data larger than streaming limit (~4MB)
-	// This will automatically fall back to queued ingestion
+	// Disable compression so the repetitive payload exceeds the 4-MiB routing threshold.
 	bigRow := fmt.Sprintf("2024-01-15T12:00:00Z,big-data,v1.0,%s,user5\n",
 		strings.Repeat("X", 5*1024*1024)) // 5MB payload
 
-	source := ingestoptions.NewStreamSource(
-		io.NopCloser(strings.NewReader(bigRow)),
-		ingestoptions.FormatCSV,
-	)
-	defer source.Close()
-
-	props := &ingestoptions.IngestRequestProperties{Format: ingestoptions.FormatCSV}
-
-	resp, err := client.Ingest(ctx, database, table, source, props)
+	resp, err := client.FromReader(ctx, strings.NewReader(bigRow),
+		azkustoingestv2.Database(database), azkustoingestv2.Table(table),
+		azkustoingestv2.FileFormat(azkustoingestv2.CSV),
+		azkustoingestv2.DontCompress())
 	if err != nil {
 		// Note: This may fail if blob upload isn't configured.
 		// In production, the queued path uploads to blob storage first.
@@ -120,18 +107,9 @@ func ingestJSON(ctx context.Context, client *azkustoingestv2.ManagedStreamingIng
 {"header":{"time":"2024-01-15T13:01:00Z","id":"pqr-678","api_version":"v3.0"},"payload":{"data":"More JSON","user":"user7"}}
 `
 
-	source := ingestoptions.NewStreamSource(
-		io.NopCloser(strings.NewReader(jsonData)),
-		ingestoptions.FormatMultiJSON,
-	)
-	defer source.Close()
-
-	props := &ingestoptions.IngestRequestProperties{
-		Format:              ingestoptions.FormatMultiJSON,
-		IngestionMappingRef: "Logs_mapping", // Must exist on the target table
-	}
-
-	resp, err := client.Ingest(ctx, database, table, source, props)
+	resp, err := client.FromReader(ctx, strings.NewReader(jsonData),
+		azkustoingestv2.Database(database), azkustoingestv2.Table(table),
+		azkustoingestv2.IngestionMappingRef("Logs_mapping", azkustoingestv2.MultiJSON))
 	if err != nil {
 		log.Fatalf("JSON ingestion failed: %v", err)
 	}
@@ -144,8 +122,8 @@ func ingestWithBuilder(ctx context.Context, client *azkustoingestv2.ManagedStrea
 	props, err := ingestoptions.NewIngestRequestPropertiesBuilder().
 		WithFormat(ingestoptions.FormatCSV).
 		WithIgnoreFirstRecord(true). // Skip header row
-		WithIngestByTags([]string{"unique-run-1"}).
-		WithIngestIfNotExists([]string{"ingest-by:unique-run-1"}). // Idempotent ingestion
+		WithTags([]string{"ingest-by:unique-run-1"}).
+		WithIfNotExists([]string{"unique-run-1"}). // Idempotent ingestion
 		WithDropByTags([]string{"v1.0"}).                          // Tag for later drop-by
 		Build()
 	if err != nil {
@@ -155,13 +133,9 @@ func ingestWithBuilder(ctx context.Context, client *azkustoingestv2.ManagedStrea
 	csvData := "header_time,header_id,api_version,data,user\n" + // Header (will be skipped)
 		"2024-01-15T14:00:00Z,stu-901,v4.0,Builder pattern,user8\n"
 
-	source := ingestoptions.NewStreamSource(
-		io.NopCloser(strings.NewReader(csvData)),
-		ingestoptions.FormatCSV,
-	)
-	defer source.Close()
-
-	resp, err := client.Ingest(ctx, database, table, source, props)
+	resp, err := client.FromReader(ctx, strings.NewReader(csvData),
+		azkustoingestv2.Database(database), azkustoingestv2.Table(table),
+		azkustoingestv2.RequestProperties(props))
 	if err != nil {
 		log.Fatalf("Builder pattern ingestion failed: %v", err)
 	}

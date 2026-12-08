@@ -16,14 +16,12 @@ package main
 import (
 	"context"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/Azure/azure-kusto-go/azkustoingestv2"
-	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
 )
 
 func main() {
@@ -68,17 +66,11 @@ func ingestFromFile(ctx context.Context, client *azkustoingestv2.StreamingIngest
 	_, _ = tmpFile.WriteString("2024-01-15T10:31:00Z,def-456,v1.0,Sample Data,user2\n")
 	tmpFile.Close()
 
-	// Create a FileSource pointing to our CSV
-	source := ingestoptions.NewFileSource(tmpFile.Name(), ingestoptions.FormatCSV)
-	defer source.Close()
-
-	// Set ingestion properties
-	props := &ingestoptions.IngestRequestProperties{
-		Format: ingestoptions.FormatCSV,
-	}
-
-	// Execute the ingestion
-	resp, err := client.Ingest(ctx, database, table, source, props)
+	resp, err := client.FromFile(ctx, tmpFile.Name(),
+		azkustoingestv2.Database(database),
+		azkustoingestv2.Table(table),
+		azkustoingestv2.FileFormat(azkustoingestv2.CSV),
+	)
 	if err != nil {
 		log.Fatalf("Streaming ingestion from file failed: %v", err)
 	}
@@ -91,18 +83,11 @@ func ingestFromStream(ctx context.Context, client *azkustoingestv2.StreamingInge
 	csvData := "2024-01-15T11:00:00Z,ghi-789,v2.0,Stream Data,user3\n" +
 		"2024-01-15T11:01:00Z,jkl-012,v2.0,More Data,user4\n"
 
-	// Create a StreamSource from the in-memory data
-	source := ingestoptions.NewStreamSource(
-		io.NopCloser(strings.NewReader(csvData)),
-		ingestoptions.FormatCSV,
+	resp, err := client.FromReader(ctx, strings.NewReader(csvData),
+		azkustoingestv2.Database(database),
+		azkustoingestv2.Table(table),
+		azkustoingestv2.FileFormat(azkustoingestv2.CSV),
 	)
-	defer source.Close()
-
-	props := &ingestoptions.IngestRequestProperties{
-		Format: ingestoptions.FormatCSV,
-	}
-
-	resp, err := client.Ingest(ctx, database, table, source, props)
 	if err != nil {
 		log.Fatalf("Streaming ingestion from stream failed: %v", err)
 	}

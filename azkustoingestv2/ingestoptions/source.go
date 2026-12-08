@@ -6,6 +6,7 @@ package ingestoptions
 import (
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -79,6 +80,15 @@ func NewBlobSource(blobPath string, format DataFormat, opts ...BlobSourceOption)
 		compressionType: CompressionNone,
 		sourceID:        uuid.New(),
 	}
+	parsed, err := url.Parse(blobPath)
+	if err != nil {
+		return nil, fmt.Errorf("invalid blob URI: %w", err)
+	}
+	compressionPath := parsed.Path
+	if parsed.RawQuery == "" {
+		compressionPath, _, _ = strings.Cut(compressionPath, ";")
+	}
+	s.compressionType = detectCompressionFromPath(compressionPath)
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -240,6 +250,7 @@ func NewStreamSource(stream io.ReadCloser, format DataFormat, opts ...StreamSour
 		format:          format,
 		compressionType: CompressionNone,
 		sourceID:        uuid.New(),
+		leaveOpen:       true,
 	}
 	for _, opt := range opts {
 		opt.applyToStream(s)
@@ -270,7 +281,8 @@ func WithStreamSourceID(id uuid.UUID) StreamSourceOption {
 }
 
 // WithLeaveOpen controls whether StreamSource.Close closes the underlying reader.
-// All ingestion modes call Close when the complete ingestion call finishes.
+// The default is true, matching azkustoingest's caller-owned reader behavior.
+// Set false to close it when the complete ingestion call finishes, on success or failure.
 func WithLeaveOpen(leaveOpen bool) StreamSourceOption {
 	return streamSourceOptionFunc(func(s *StreamSource) { s.leaveOpen = leaveOpen })
 }

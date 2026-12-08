@@ -24,11 +24,13 @@ import (
 // QueuedIngestClient handles ingestion through the queued ingestion path.
 // It uploads local sources to blob storage, then submits them to the DM service.
 type QueuedIngestClient struct {
+	defaults          ingestionDefaults
 	apiClient    *APIClient
 	configCache  config.ConfigurationCache
 	uploader     upload.Uploader
 	ownsUploader bool
 	logger       *slog.Logger
+	submitRetryPolicy ingestoptions.IngestRetryPolicy
 
 	ownsConfigCache bool
 	closeOnce       sync.Once
@@ -44,18 +46,21 @@ func newQueuedIngestClient(apiClient *APIClient, configCache config.Configuratio
 		uploader:     uploader,
 		ownsUploader: ownsUploader,
 		logger:       slog.Default(),
+		submitRetryPolicy: defaultQueuedSubmitRetryPolicy(),
 	}
 }
 
-// Ingest ingests data from a single source.
-func (c *QueuedIngestClient) Ingest(ctx context.Context, database, table string, source ingestoptions.IngestionSource, props *ingestoptions.IngestRequestProperties) (*ingestoptions.ExtendedIngestResponse, error) {
+func (c *QueuedIngestClient) ingestSource(ctx context.Context, database, table string, source ingestoptions.IngestionSource, props *ingestoptions.IngestRequestProperties) (*ingestoptions.ExtendedIngestResponse, error) {
 	defer closeIngestionSource(source, c.logger)
+	if err := validateDestination(database, table); err != nil {
+		return nil, err
+	}
 	if err := validateIngestionSource(source); err != nil {
 		return nil, err
 	}
 	switch s := source.(type) {
 	case *ingestoptions.BlobSource:
-		return c.IngestBlobs(ctx, database, table, []*ingestoptions.BlobSource{s}, props)
+		return c.ingestBlobs(ctx, database, table, []*ingestoptions.BlobSource{s}, props)
 	case ingestoptions.LocalSource:
 		props = normalizeIngestProperties(s, props)
 		if err := props.Validate(); err != nil {
@@ -69,7 +74,7 @@ func (c *QueuedIngestClient) Ingest(ctx context.Context, database, table string,
 		if err != nil {
 			return nil, fmt.Errorf("failed to upload source: %w", err)
 		}
-		return c.IngestBlobs(ctx, database, table, []*ingestoptions.BlobSource{blobSource}, props)
+		return c.ingestBlobs(ctx, database, table, []*ingestoptions.BlobSource{blobSource}, props)
 	default:
 		return nil, ingestoptions.NewIngestClientError(
 			fmt.Sprintf("unsupported ingestion source type: %T", source), nil, true,
@@ -77,8 +82,10 @@ func (c *QueuedIngestClient) Ingest(ctx context.Context, database, table string,
 	}
 }
 
-// IngestBlobs ingests data from multiple blob sources.
-func (c *QueuedIngestClient) IngestBlobs(ctx context.Context, database, table string, sources []*ingestoptions.BlobSource, props *ingestoptions.IngestRequestProperties) (*ingestoptions.ExtendedIngestResponse, error) {
+func (c *QueuedIngestClient) ingestBlobs(ctx context.Context, database, table string, sources []*ingestoptions.BlobSource, props *ingestoptions.IngestRequestProperties) (*ingestoptions.ExtendedIngestResponse, error) {
+	if err := validateDestination(database, table); err != nil {
+		return nil, err
+	}
 	if len(sources) == 0 {
 		return nil, ingestoptions.NewIngestClientError("sources list cannot be empty", nil, true)
 	}
@@ -177,20 +184,18 @@ func (c *QueuedIngestClient) IngestBlobs(ctx context.Context, database, table st
 			EnableTracking:            props.EnableTracking,
 			IgnoreFirstRecord:         props.IgnoreFirstRecord,
 			IgnoreLastRecordIfInvalid: props.IgnoreLastRecordIfInvalid,
-			IngestIfNotExists:         props.IngestIfNotExists,
+			IngestIfNotExists:         props.IfNotExists,
 			Tags:                      props.SynthesizeTags(),
 			SkipBatching:              props.SkipBatching,
-			DeleteAfterDownload:       props.DeleteAfterDownload,
 			IgnoreSizeLimit:           props.IgnoreSizeLimit,
 			CreationTime:              props.CreationTime,
 			ZipPattern:                props.ZipPattern,
 			ExtendSchema:              props.ExtendSchema,
-			RecreateSchema:            props.RecreateSchema,
 		},
 	}
 
 	// Submit to DM
-	response, err := c.apiClient.PostQueuedIngest(ctx, database, table, request)
+	response, err := c.submitWithRetries(ctx, database, table, request)
 	if err != nil {
 		return nil, fmt.Errorf("queued ingest failed: %w", err)
 	}
@@ -278,12 +283,10 @@ type ingestRequestPayload struct {
 	IngestIfNotExists         []string `json:"ingestIfNotExists,omitempty"`
 	Tags                      []string `json:"tags,omitempty"`
 	SkipBatching              bool     `json:"skipBatching,omitempty"`
-	DeleteAfterDownload       bool     `json:"deleteAfterDownload,omitempty"`
 	IgnoreSizeLimit           bool     `json:"ignoreSizeLimit,omitempty"`
 	CreationTime              string   `json:"creationTime,omitempty"`
 	ZipPattern                string   `json:"zipPattern,omitempty"`
 	ExtendSchema              bool     `json:"extend_schema,omitempty"`
-	RecreateSchema            bool     `json:"recreate_schema,omitempty"`
 }
 
 // ingestRequest is the full queued ingest request payload.
@@ -315,11 +318,21 @@ func (a *APIClient) PostQueuedIngest(ctx context.Context, database, table string
 	}
 	resp, err := a.baseClient.DoJSON(ctx, "POST", apiURL, request, &result)
 	if err != nil {
-		return nil, fmt.Errorf("queued ingest POST failed: %w", err)
+		return nil, classifyQueuedSubmitFailure(resp, err)
 	}
 
 	if resp.StatusCode != 200 {
-		return nil, httpclient.ParseErrorResponse(resp)
+		err, serviceError := httpclient.ParseErrorResponseWithServiceError(resp)
+		return nil, &queuedSubmitError{
+			cause: err,
+			safeToResubmit: resp.StatusCode == http.StatusTooManyRequests ||
+				(resp.StatusCode != http.StatusNotFound && serviceError != nil &&
+					serviceError.IsPermanent != nil && !*serviceError.IsPermanent),
+			retryAfter: resp.Header.Get("Retry-After"),
+		}
+	}
+	if strings.TrimSpace(result.IngestionOperationID) == "" {
+		return nil, unknownQueuedSubmitOutcome(resp.StatusCode, fmt.Errorf("response is missing ingestionOperationId"))
 	}
 
 	return &ingestoptions.IngestResponse{

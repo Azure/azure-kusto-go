@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -23,7 +25,7 @@ type typedNilReadCloser struct {
 	io.ReadCloser
 }
 
-func newInputValidationClient(t *testing.T, mode string, calls *atomic.Int32) IngestClient {
+func newInputValidationClient(t *testing.T, mode string, calls *atomic.Int32) sourceIngestClient {
 	t.Helper()
 	options := []ClientOption{
 		WithTokenProvider(func(context.Context) (string, error) {
@@ -35,7 +37,7 @@ func newInputValidationClient(t *testing.T, mode string, calls *atomic.Int32) In
 			return nil, errors.New("unexpected HTTP request for invalid input")
 		})}),
 	}
-	var client IngestClient
+	var client sourceIngestClient
 	var err error
 	switch mode {
 	case "queued":
@@ -94,7 +96,7 @@ func TestIngestRejectsNilSources(t *testing.T) {
 						props = &ingestoptions.IngestRequestProperties{Format: ingestoptions.FormatCSV}
 					}
 					assertInvalidInputCall(t, func() error {
-						result, err := client.Ingest(context.Background(), "db", "table", tc.source, props)
+						result, err := client.ingestSource(context.Background(), "db", "table", tc.source, props)
 						if result != nil {
 							t.Errorf("invalid source returned a result: %+v", result)
 						}
@@ -128,7 +130,7 @@ func TestIngestRejectsTypedNilReaders(t *testing.T) {
 					if custom {
 						source = &customNilLocalSource{StreamSource: source.(*ingestoptions.StreamSource)}
 					}
-					result, err := client.Ingest(context.Background(), "db", "table", source, nil)
+					result, err := client.ingestSource(context.Background(), "db", "table", source, nil)
 					var clientErr *ingestoptions.IngestClientError
 					var uploadErr *ingestoptions.UploadFailedError
 					permanent := errors.As(err, &clientErr) && clientErr.IsPermanent ||
@@ -192,7 +194,7 @@ func TestIngestBlobsRejectsNilEntries(t *testing.T) {
 			var calls atomic.Int32
 			client := newInputValidationClient(t, "queued", &calls).(*QueuedIngestClient)
 			assertInvalidInputCall(t, func() error {
-				result, err := client.IngestBlobs(context.Background(), "db", "table", tc.sources, nil)
+				result, err := client.ingestBlobs(context.Background(), "db", "table", tc.sources, nil)
 				if result != nil {
 					t.Errorf("invalid source list returned a result: %+v", result)
 				}
@@ -200,6 +202,91 @@ func TestIngestBlobsRejectsNilEntries(t *testing.T) {
 			})
 			if calls.Load() != 0 {
 				t.Fatal("invalid blob list reached configuration lookup, authentication or HTTP")
+			}
+		})
+	}
+}
+
+func TestStreamingRejectsQueuedOnlyOptions(t *testing.T) {
+	tests := []struct {
+		name   string
+		option FileOption
+		props  ingestoptions.IngestRequestProperties
+	}{
+		{name: "FlushImmediately", option: FlushImmediately(), props: ingestoptions.IngestRequestProperties{SkipBatching: true}},
+		{name: "Tags", option: Tags([]string{"tag"}), props: ingestoptions.IngestRequestProperties{Tags: []string{"tag"}}},
+		{name: "Tags-empty", option: Tags([]string{}), props: ingestoptions.IngestRequestProperties{Tags: []string{}}},
+		{name: "Tags-nil", option: Tags(nil)},
+		{name: "IfNotExists", option: IfNotExists(`["tag"]`), props: ingestoptions.IngestRequestProperties{IfNotExists: []string{"tag"}}},
+		{name: "IfNotExists-empty", option: IfNotExists(`[]`), props: ingestoptions.IngestRequestProperties{IfNotExists: []string{}}},
+		{name: "IgnoreFirstRecord", option: IgnoreFirstRecord(), props: ingestoptions.IngestRequestProperties{IgnoreFirstRecord: true}},
+		{name: "EnableTracking", option: EnableTracking(), props: ingestoptions.IngestRequestProperties{EnableTracking: true}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, entry := range []string{"reader", "file", "blob", "request-properties"} {
+				if tc.name == "Tags-nil" && entry == "request-properties" {
+					continue // Nil properties represent an unset option.
+				}
+				t.Run(entry, func(t *testing.T) {
+					var calls atomic.Int32
+					client := newInputValidationClient(t, "streaming", &calls)
+					reader := strings.NewReader("Alice,30\n")
+					options := []FileOption{Database("db"), Table("table"), tc.option}
+					if entry == "request-properties" {
+						options[2] = RequestProperties(&tc.props)
+					}
+					assertInvalidInputCall(t, func() error {
+						var result *ingestoptions.ExtendedIngestResponse
+						var err error
+						switch entry {
+						case "reader":
+							result, err = client.FromReader(t.Context(), reader, options...)
+						case "file":
+							result, err = client.FromFile(t.Context(), filepath.Join(t.TempDir(), "missing.csv"), options...)
+						default:
+							result, err = client.FromFile(t.Context(), "https://storage.example/data.csv", options...)
+						}
+						if result != nil {
+							t.Errorf("unsupported option returned an operation: %+v", result)
+						}
+						optionName := strings.SplitN(tc.name, "-", 2)[0]
+						if err == nil || !strings.Contains(err.Error(), optionName) {
+							t.Errorf("expected error naming %s, got %v", optionName, err)
+						}
+						return err
+					})
+					if calls.Load() != 0 || reader.Len() != len("Alice,30\n") {
+						t.Fatal("unsupported option reached authentication, HTTP or source reading")
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestStreamingUnsupportedOptionReaderOwnership(t *testing.T) {
+	for _, leaveOpen := range []bool{false, true} {
+		t.Run(fmt.Sprintf("leave-open=%t", leaveOpen), func(t *testing.T) {
+			client := NewStreamingIngestClient(nil)
+			reader := &trackedTestStream{Reader: strings.NewReader("Alice,30\n")}
+			assertInvalidInputCall(t, func() error {
+				result, err := client.FromReader(t.Context(), reader,
+					Database("db"), Table("table"), EnableTracking(), WithLeaveOpen(leaveOpen))
+				if result != nil {
+					t.Errorf("unsupported option returned an operation: %+v", result)
+				}
+				return err
+			})
+			var wantCloses int32
+			if !leaveOpen {
+				wantCloses = 1
+			}
+			if got := reader.closes.Load(); got != wantCloses {
+				t.Fatalf("reader closes=%d, want %d", got, wantCloses)
+			}
+			if err := reader.Close(); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

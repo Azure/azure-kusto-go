@@ -21,7 +21,10 @@ import (
 //
 // Streaming ingestion provides low-latency data ingestion but does not support
 // operation tracking. GetOperationSummary and GetOperationDetails return empty results.
+// Queued-only options FlushImmediately, Tags, IfNotExists, IgnoreFirstRecord,
+// and EnableTracking are rejected.
 type StreamingIngestClient struct {
+	defaults  ingestionDefaults
 	apiClient *APIClient
 	logger    *slog.Logger
 }
@@ -34,23 +37,45 @@ func NewStreamingIngestClient(apiClient *APIClient) *StreamingIngestClient {
 	}
 }
 
-// Ingest ingests data from the specified source via streaming ingestion.
-// Inline ingestion mappings are not supported by direct streaming.
-func (c *StreamingIngestClient) Ingest(ctx context.Context, database, table string, source ingestoptions.IngestionSource, props *ingestoptions.IngestRequestProperties) (*ingestoptions.ExtendedIngestResponse, error) {
+func (c *StreamingIngestClient) ingestSource(ctx context.Context, database, table string, source ingestoptions.IngestionSource, props *ingestoptions.IngestRequestProperties) (*ingestoptions.ExtendedIngestResponse, error) {
 	defer closeIngestionSource(source, c.logger)
 	if props != nil && len(props.IngestionMapping) > 0 {
 		return nil, ingestoptions.NewIngestClientError("inline ingestion mappings are not supported by the streaming client", nil, true)
 	}
+	if err := validateStreamingProperties(props); err != nil {
+		return nil, err
+	}
 	return c.ingest(ctx, database, table, source, props)
+}
+
+func validateStreamingProperties(props *ingestoptions.IngestRequestProperties) error {
+	if props == nil {
+		return nil
+	}
+	var unsupported string
+	switch {
+	case props.SkipBatching:
+		unsupported = "FlushImmediately"
+	case props.Tags != nil:
+		unsupported = "Tags"
+	case props.IfNotExists != nil:
+		unsupported = "IfNotExists"
+	case props.IgnoreFirstRecord:
+		unsupported = "IgnoreFirstRecord"
+	case props.EnableTracking:
+		unsupported = "EnableTracking"
+	default:
+		return nil
+	}
+	return ingestoptions.NewIngestClientError(
+		fmt.Sprintf("%s is not supported by the direct streaming client", unsupported), nil, true,
+	)
 }
 
 // ingest is shared with managed ingestion, which retains inline mappings for queued fallback.
 func (c *StreamingIngestClient) ingest(ctx context.Context, database, table string, source ingestoptions.IngestionSource, props *ingestoptions.IngestRequestProperties) (*ingestoptions.ExtendedIngestResponse, error) {
-	if database == "" {
-		return nil, ingestoptions.NewIngestRequestError("database cannot be empty", nil, true)
-	}
-	if table == "" {
-		return nil, ingestoptions.NewIngestRequestError("table cannot be empty", nil, true)
+	if err := validateDestination(database, table); err != nil {
+		return nil, err
 	}
 	if err := validateIngestionSource(source); err != nil {
 		return nil, err

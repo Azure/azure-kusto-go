@@ -14,10 +14,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"testing/iotest"
+
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/policy"
@@ -58,7 +61,7 @@ func TestManagedStreamingReplaysPayload(t *testing.T) {
 		{name: "initial-file-offset", file: true, offset: true, failures: 2, status: http.StatusInternalServerError, queued: true},
 		{name: "already-compressed-fallback", compressed: true, failures: 2, status: http.StatusInternalServerError, queued: true},
 		{name: "dont-compress-fallback", dontCompress: true, failures: 2, status: http.StatusInternalServerError, queued: true},
-		{name: "large-non-seekable-prefix", large: true, queued: true},
+		{name: "large-non-seekable-prefix", large: true, queued: true, dontCompress: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			payload := []byte("name\nAlice\n")
@@ -214,7 +217,7 @@ func TestManagedStreamingReplaysPayload(t *testing.T) {
 			}
 			defer client.Close()
 			t.Cleanup(client.queuedClient.configCache.Close)
-			response, err := client.Ingest(context.Background(), "db", "table", source, nil)
+			response, err := client.ingestSource(context.Background(), "db", "table", source, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -283,7 +286,7 @@ func TestManagedStreamingReadFailureDoesNotSubmit(t *testing.T) {
 	defer client.Close()
 	t.Cleanup(client.queuedClient.configCache.Close)
 	source := ingestoptions.NewStreamSource(io.NopCloser(iotest.ErrReader(want)), ingestoptions.FormatCSV)
-	_, err = client.Ingest(context.Background(), "db", "table", source, nil)
+	_, err = client.ingestSource(context.Background(), "db", "table", source, nil)
 	if !errors.Is(err, want) {
 		t.Fatalf("expected source read failure, got %v", err)
 	}
@@ -317,10 +320,226 @@ func TestManagedStreamingCancellationDoesNotFallBack(t *testing.T) {
 			}
 			defer client.Close()
 			t.Cleanup(client.queuedClient.configCache.Close)
-			source := newMockE2ESource(t, tc.file, []byte("name\nAlice\n"), tc.leaveOpen)
-			_, err = client.Ingest(ctx, "db", "table", source, nil)
+			source := newTestLocalSource(t, tc.file, []byte("name\nAlice\n"), tc.leaveOpen)
+			_, err = client.ingestSource(ctx, "db", "table", source, nil)
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("expected context cancellation, got %v", err)
+			}
+		})
+	}
+}
+
+func TestManagedBlobSizeRouting(t *testing.T) {
+	const threshold int64 = 4 * 1024 * 1024
+	const azureBlob = "https://account.blob.core.windows.net/container/data.csv"
+	for _, tc := range []struct {
+		name        string
+		uri         string
+		size        int64
+		known       bool
+		compression *ingestoptions.CompressionType
+		queued      bool
+		skipFetch   bool
+		policyQueue bool
+	}{
+		{name: "gzip-boundary", uri: azureBlob + ".gz?sig=test-sas", size: threshold},
+		{name: "gzip-above-boundary", uri: azureBlob + ".gz?sig=test-sas", size: threshold + 1, queued: true},
+		{name: "zip-above-boundary", uri: azureBlob + ".zip?sig=test-sas", size: threshold + 1, queued: true},
+		{name: "uncompressed-estimated-boundary", uri: azureBlob + "?sig=test-sas", size: threshold * 11},
+		{name: "uncompressed-integer-estimation", uri: azureBlob + "?sig=test-sas", size: threshold*11 + 10},
+		{name: "uncompressed-above-boundary", uri: azureBlob + "?sig=test-sas", size: (threshold + 1) * 11, queued: true},
+		{name: "explicit-compression", uri: azureBlob + "?sig=test-sas", size: threshold + 1,
+			compression: blobCompression(ingestoptions.CompressionGZip), queued: true},
+		{name: "explicit-no-compression", uri: azureBlob + ".gz?sig=test-sas", size: threshold + 1,
+			compression: blobCompression(ingestoptions.CompressionNone)},
+		{name: "known-compressed-size", uri: azureBlob + ".gz?sig=test-sas", size: threshold + 1, known: true, queued: true},
+		{name: "known-uncompressed-size", uri: azureBlob + "?sig=test-sas", size: (threshold + 1) * 11, known: true, queued: true},
+		{name: "shared-key-size", uri: azureBlob + ";a2V5", size: (threshold + 1) * 11, queued: true},
+		{name: "shared-key-compressed-size", uri: azureBlob + ".gz;a2V5", size: threshold + 1, queued: true},
+		{name: "non-azure-unknown", uri: "https://storage.example/container/data.csv.gz", skipFetch: true},
+		{name: "managed-identity-unknown", uri: azureBlob + ";managed_identity=system", skipFetch: true},
+		{name: "token-unknown", uri: azureBlob + ";token=storage-token", skipFetch: true},
+		{name: "known-service-authenticated-size", uri: azureBlob + ";token=storage-token",
+			compression: blobCompression(ingestoptions.CompressionGZip), size: threshold + 1, known: true, queued: true},
+		{name: "known-inferred-service-authenticated-size", uri: azureBlob + ".gz;managed_identity=system",
+			size: threshold + 1, known: true, queued: true},
+		{name: "queued-policy-skips-properties", uri: azureBlob + "?sig=test-sas", skipFetch: true, policyQueue: true, queued: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opts []ingestoptions.BlobSourceOption
+			if tc.compression != nil {
+				opts = append(opts, ingestoptions.WithBlobCompression(*tc.compression))
+			}
+			source, err := ingestoptions.NewBlobSource(tc.uri, ingestoptions.FormatCSV, opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.known {
+				source.BlobExactSize = tc.size
+			}
+			heads, streamed, queued := 0, 0, 0
+			httpClient := &http.Client{Transport: endpointCorrectionTransport(func(r *http.Request) (*http.Response, error) {
+				status, body := http.StatusOK, "{}"
+				headers := make(http.Header)
+				if r.URL.Host == "account.blob.core.windows.net" {
+					heads++
+					if r.Method != http.MethodHead || r.Header.Get("Authorization") == "Bearer kusto-token" {
+						t.Errorf("invalid storage properties request: method=%s headers=%v", r.Method, r.Header)
+					}
+					if strings.Contains(tc.uri, ";a2V5") {
+						if !strings.HasPrefix(r.Header.Get("Authorization"), "SharedKey account:") || strings.Contains(r.URL.Path, ";") {
+							t.Error("shared key was not applied exclusively as storage authentication")
+						}
+					} else if r.Header.Get("Authorization") != "" || r.URL.Query().Get("sig") != "test-sas" {
+						t.Error("properties request did not retain SAS-only authentication")
+					}
+					headers.Set("Content-Length", strconv.FormatInt(tc.size, 10))
+				} else {
+					if r.Header.Get("Authorization") != "Bearer kusto-token" {
+						t.Error("Kusto request lost its authentication")
+					}
+					switch r.URL.Path {
+					case "/v1/rest/ingestion/configuration":
+						body = `{"ingestionSettings":{"maxBlobsPerBatch":70}}`
+					case "/v1/rest/ingest/db/table":
+						streamed++
+						var payload map[string]string
+						if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+							return nil, err
+						}
+						if payload["SourceUri"] != tc.uri || r.Header.Get("Content-Encoding") != "" {
+							t.Error("streaming changed the blob URI or compressed its JSON body")
+						}
+					case "/v1/rest/ingestion/queued/db/table":
+						queued++
+						var payload ingestRequest
+						if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+							return nil, err
+						}
+						if len(payload.Blobs) != 1 || payload.Blobs[0].URL != tc.uri ||
+							payload.Blobs[0].SourceID != source.SourceID().String() ||
+							payload.Blobs[0].RawSize != source.BlobExactSize ||
+							payload.Properties.IngestionMappingRef != "CSVMapping" {
+							t.Error("size routing changed queued source metadata or mapping")
+						}
+						body = `{"ingestionOperationId":"queued-operation"}`
+					default:
+						t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					}
+				}
+				if r.Body != nil {
+					if err := r.Body.Close(); err != nil {
+						return nil, err
+					}
+				}
+				return &http.Response{StatusCode: status, Header: headers,
+					Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+			})}
+			client, err := NewManagedStreamingClient("https://ingest-test.kusto.windows.net", "https://test.kusto.windows.net",
+				WithHTTPClient(httpClient),
+				WithTokenProvider(func(context.Context) (string, error) { return "kusto-token", nil }))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = client.Close() })
+			if tc.policyQueue {
+				client.policy = forceQueuedStreamingPolicy{client.policy}
+			}
+			response, err := client.ingestSource(t.Context(), "db", "table", source,
+				&ingestoptions.IngestRequestProperties{IngestionMappingRef: "CSVMapping"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantHeads := 1
+			if tc.known || tc.skipFetch {
+				wantHeads = 0
+			}
+			wantKind, wantStreamed, wantQueued := ingestoptions.IngestKindStreaming, 1, 0
+			if tc.queued {
+				wantKind, wantStreamed, wantQueued = ingestoptions.IngestKindQueued, 0, 1
+			}
+			if response.Kind != wantKind || heads != wantHeads || streamed != wantStreamed || queued != wantQueued {
+				t.Fatalf("kind=%v heads=%d streamed=%d queued=%d; want %v %d %d %d",
+					response.Kind, heads, streamed, queued, wantKind, wantHeads, wantStreamed, wantQueued)
+			}
+			if !tc.known && source.BlobExactSize != 0 {
+				t.Error("blob size lookup mutated the caller's source")
+			}
+		})
+	}
+}
+
+func blobCompression(value ingestoptions.CompressionType) *ingestoptions.CompressionType {
+	return &value
+}
+
+func TestBlobSourceRejectsMalformedURI(t *testing.T) {
+	source, err := ingestoptions.NewBlobSource("https://account.blob.core.windows.net/container/%zz", ingestoptions.FormatCSV)
+	if source != nil || err == nil {
+		t.Fatalf("malformed blob URI returned success: source=%v err=%v", source, err)
+	}
+}
+
+func TestManagedBlobSizeFetchFailuresDoNotIngest(t *testing.T) {
+	for _, scenario := range []string{"forbidden", "missing-length", "cancel-before-fetch", "cancel-during-fetch", "invalid-path"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			heads, ingests := 0, 0
+			httpClient := &http.Client{Transport: endpointCorrectionTransport(func(r *http.Request) (*http.Response, error) {
+				if r.Method != http.MethodHead {
+					ingests++
+					return nil, errors.New("unexpected ingestion after size-fetch failure")
+				}
+				heads++
+				if scenario == "cancel-during-fetch" {
+					cancel()
+					return nil, ctx.Err()
+				}
+				status := http.StatusOK
+				if scenario == "forbidden" {
+					status = http.StatusForbidden
+				}
+				return &http.Response{StatusCode: status, Header: make(http.Header),
+					Body: http.NoBody, Request: r}, nil
+			})}
+			client, err := NewManagedStreamingClient("https://ingest-test.kusto.windows.net", "https://test.kusto.windows.net",
+				WithHTTPClient(httpClient))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = client.Close() })
+			uri := "https://account.blob.core.windows.net/container/data.csv?sig=test-sas"
+			if scenario == "invalid-path" {
+				uri = "https://account.blob.core.windows.net/container"
+			}
+			source, err := ingestoptions.NewBlobSource(uri, ingestoptions.FormatCSV)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "cancel-before-fetch" {
+				cancel()
+			}
+			response, err := client.ingestSource(ctx, "db", "table", source, nil)
+			if response != nil || err == nil || ingests != 0 {
+				t.Fatalf("size-fetch failure returned success or ingested: response=%v err=%v ingests=%d",
+					response, err, ingests)
+			}
+			if strings.HasPrefix(scenario, "cancel-") && !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancellation was not preserved: %v", err)
+			}
+			if scenario == "forbidden" {
+				var storageErr *azcore.ResponseError
+				if !errors.As(err, &storageErr) || storageErr.StatusCode != http.StatusForbidden {
+					t.Fatalf("storage error was not preserved: %v", err)
+				}
+			}
+			wantHeads := 1
+			if scenario == "cancel-before-fetch" || scenario == "invalid-path" {
+				wantHeads = 0
+			}
+			if heads != wantHeads {
+				t.Fatalf("properties requests=%d, want %d", heads, wantHeads)
 			}
 		})
 	}

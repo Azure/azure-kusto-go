@@ -12,10 +12,8 @@ import (
 
 // IngestClient defines the interface for ingesting data into Kusto.
 //
-// Ingestion can be done from:
-//   - A local file (FileSource)
-//   - A stream (StreamSource)
-//   - A blob (BlobSource)
+// FromFile accepts a local path or an existing blob URI; FromReader accepts an
+// io.Reader. Set database and table using client defaults or per-call options.
 //
 // To track the result, set IngestRequestProperties.EnableTracking to true,
 // then use GetOperationSummary and GetOperationDetails. Queued and managed
@@ -23,12 +21,14 @@ import (
 type IngestClient interface {
 	io.Closer
 
-	// Ingest ingests data from the specified source into the given database and table.
-	// FileSource handles are closed when the call returns, including on failure.
-	// StreamSource readers are closed when the call returns unless
-	// WithLeaveOpen(true) is set, regardless of the ingestion route.
-	// Nil and typed-nil sources return a permanent SDK argument error.
-	Ingest(ctx context.Context, database, table string, source ingestoptions.IngestionSource, props *ingestoptions.IngestRequestProperties) (*ingestoptions.ExtendedIngestResponse, error)
+	// FromFile ingests a local file or blob URI. SDK-opened handles are closed
+	// when the call returns, including on failure.
+	FromFile(ctx context.Context, path string, options ...FileOption) (*ingestoptions.ExtendedIngestResponse, error)
+
+	// FromReader ingests a reader, which remains caller-owned and open by default.
+	// WithLeaveOpen(false) closes them when the call returns, regardless of route.
+	// Nil and typed-nil readers return a permanent SDK argument error.
+	FromReader(ctx context.Context, reader io.Reader, options ...FileOption) (*ingestoptions.ExtendedIngestResponse, error)
 
 	// GetOperationSummary returns a summary of the ingestion operation.
 	// Requires EnableTracking to be true in IngestRequestProperties.
@@ -47,7 +47,7 @@ type MultiIngestClient interface {
 
 	// IngestBlobs ingests data from multiple blob sources.
 	// Empty lists and nil entries return a permanent SDK argument error.
-	IngestBlobs(ctx context.Context, database, table string, sources []*ingestoptions.BlobSource, props *ingestoptions.IngestRequestProperties) (*ingestoptions.ExtendedIngestResponse, error)
+	IngestBlobs(ctx context.Context, sources []*ingestoptions.BlobSource, options ...FileOption) (*ingestoptions.ExtendedIngestResponse, error)
 
 	// MaxSourcesPerMultiIngest returns the maximum number of sources per multi-ingest call.
 	MaxSourcesPerMultiIngest(ctx context.Context) (int, error)

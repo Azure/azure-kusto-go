@@ -19,7 +19,7 @@ import (
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/policy"
 )
 
-func TestUploadSizeFailureDoesNotSubmitQueuedRequest(t *testing.T) {
+func TestEmptyUploadDoesNotSubmitQueuedRequest(t *testing.T) {
 	for _, method := range []ingestoptions.UploadMethod{ingestoptions.UploadMethodStorage, ingestoptions.UploadMethodLake} {
 		for _, managed := range []bool{false, true} {
 			for _, tc := range []struct {
@@ -28,7 +28,6 @@ func TestUploadSizeFailureDoesNotSubmitQueuedRequest(t *testing.T) {
 				code    ingestoptions.UploadErrorCode
 			}{
 				{"empty", "", ingestoptions.UploadErrorSourceIsEmpty},
-				{"oversize", strings.Repeat("x", 8193), ingestoptions.UploadErrorSourceSizeLimitExceed},
 			} {
 				t.Run(fmt.Sprintf("%s/managed=%v/%s", method, managed, tc.name), func(t *testing.T) {
 					var submitted atomic.Int32
@@ -65,14 +64,11 @@ func TestUploadSizeFailureDoesNotSubmitQueuedRequest(t *testing.T) {
 					defer server.Close()
 					source := ingestoptions.NewStreamSource(io.NopCloser(strings.NewReader(tc.payload)), ingestoptions.FormatCSV)
 					t.Cleanup(func() { _ = source.Close() })
-					opts := []ClientOption{WithMaxDataSize(8192), WithUploadMethod(method)}
-					var client IngestClient
+					opts := []ClientOption{WithUploadMethod(method)}
+					var client sourceIngestClient
 					var err error
 					if managed {
-						p := policy.NewDefaultManagedStreamingPolicy()
-						p.StreamingErrorCallback(source, "db", "table", policy.ManagedStreamingRequestFailureDetails{
-							ErrorCategory: policy.ErrorCategoryTableConfigurationPreventsStreaming,
-						})
+						p := forceQueuedStreamingPolicy{policy.NewDefaultManagedStreamingPolicy()}
 						client, err = NewManagedStreamingClient(server.URL, server.URL,
 							append(opts, withManagedStreamingPolicy(p))...)
 					} else {
@@ -82,7 +78,7 @@ func TestUploadSizeFailureDoesNotSubmitQueuedRequest(t *testing.T) {
 						t.Fatal(err)
 					}
 					t.Cleanup(func() { _ = client.Close() })
-					result, err := client.Ingest(context.Background(), "db", "table", source, nil)
+					result, err := client.ingestSource(context.Background(), "db", "table", source, nil)
 					var uploadErr *ingestoptions.UploadFailedError
 					if result != nil || !errors.As(err, &uploadErr) || uploadErr.ErrorCode != tc.code {
 						t.Fatalf("expected %s, got result=%v err=%v", tc.code, result, err)

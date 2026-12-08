@@ -29,24 +29,46 @@ func (c *ExtendedContainerInfo) BuildBlobPath(blobName string, compression inges
 	return u.String()
 }
 
-// RoundRobinContainerList is a thread-safe list of containers that provides
-// round-robin selection across all clients sharing the same list instance.
-//
-// The counter is stored within this struct, so all uploaders sharing the same
-// ConfigurationCache will distribute their uploads evenly across containers.
+// RoundRobinContainerList shares destination health and a round-robin counter.
+// Ranked snapshots prefer healthier destinations and rotate equal-health targets.
 type RoundRobinContainerList struct {
 	containers   []*ExtendedContainerInfo
 	currentIndex atomic.Int64
+	health       *DestinationHealth
 }
 
 // NewRoundRobinContainerList creates a new RoundRobinContainerList from containers.
 func NewRoundRobinContainerList(containers []*ExtendedContainerInfo) *RoundRobinContainerList {
+	return NewContainerListWithHealth(containers, NewDestinationHealth())
+}
+
+// NewContainerListWithHealth retains health when configuration replaces its target list.
+func NewContainerListWithHealth(containers []*ExtendedContainerInfo, health *DestinationHealth) *RoundRobinContainerList {
 	r := &RoundRobinContainerList{
 		containers: containers,
+		health:     health,
 	}
 	// Initialize to -1 so first Add(1) returns 0
 	r.currentIndex.Store(-1)
 	return r
+}
+
+// Ranked returns a private retry order so concurrent uploads cannot consume its turns.
+func (r *RoundRobinContainerList) Ranked() []*ExtendedContainerInfo {
+	if len(r.containers) == 0 {
+		return nil
+	}
+	start := r.nextIndex()
+	ordered := make([]*ExtendedContainerInfo, 0, len(r.containers))
+	ordered = append(ordered, r.containers[start:]...)
+	ordered = append(ordered, r.containers[:start]...)
+	r.health.rank(ordered)
+	return ordered
+}
+
+// ReportResult updates health for this list's account or folder.
+func (r *RoundRobinContainerList) ReportResult(container *ExtendedContainerInfo, success bool) {
+	r.health.report(container, success)
 }
 
 // EmptyRoundRobinContainerList creates an empty RoundRobinContainerList.
@@ -60,13 +82,17 @@ func (r *RoundRobinContainerList) Next() *ExtendedContainerInfo {
 	if len(r.containers) == 0 {
 		return nil
 	}
+	return r.containers[r.nextIndex()]
+}
+
+func (r *RoundRobinContainerList) nextIndex() int {
 	next := r.currentIndex.Add(1)
 	size := int64(len(r.containers))
 	idx := next % size
 	if idx < 0 {
 		idx += size
 	}
-	return r.containers[idx]
+	return int(idx)
 }
 
 // Len returns the number of containers.

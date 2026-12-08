@@ -14,9 +14,6 @@ func TestConstants(t *testing.T) {
 	if ingestoptions.StreamingMaxRequestBodySize <= 0 {
 		t.Error("StreamingMaxRequestBodySize should be positive")
 	}
-	if ingestoptions.UploadContainerMaxDataSizeBytes <= 0 {
-		t.Error("UploadContainerMaxDataSizeBytes should be positive")
-	}
 	if ingestoptions.UploadContainerMaxConcurrency <= 0 {
 		t.Error("UploadContainerMaxConcurrency should be positive")
 	}

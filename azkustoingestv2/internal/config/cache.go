@@ -23,21 +23,26 @@ type ConfigurationCache interface {
 	Close()
 }
 
-// CachedConfigurationData wraps a ConfigurationResponse with pre-created
-// RoundRobinContainerList instances for even distribution of uploads.
+// CachedConfigurationData shares independently ranked Blob and OneLake destination lists.
 type CachedConfigurationData struct {
 	Response *ConfigurationResponse
 
 	storageOnce          sync.Once
 	storageContainerList *resources.RoundRobinContainerList
+	storageHealth        *resources.DestinationHealth
 
 	lakeOnce          sync.Once
 	lakeContainerList *resources.RoundRobinContainerList
+	lakeHealth        *resources.DestinationHealth
 }
 
 // NewCachedConfigurationData creates a new CachedConfigurationData.
 func NewCachedConfigurationData(response *ConfigurationResponse) *CachedConfigurationData {
-	return &CachedConfigurationData{Response: response}
+	return &CachedConfigurationData{
+		Response:      response,
+		storageHealth: resources.NewDestinationHealth(),
+		lakeHealth:    resources.NewDestinationHealth(),
+	}
 }
 
 // StorageContainerList returns the RoundRobinContainerList for storage containers.
@@ -55,7 +60,7 @@ func (c *CachedConfigurationData) StorageContainerList() *resources.RoundRobinCo
 					UploadMethod:  ingestoptions.UploadMethodStorage,
 				}
 			}
-			c.storageContainerList = resources.NewRoundRobinContainerList(containers)
+			c.storageContainerList = resources.NewContainerListWithHealth(containers, c.storageHealth)
 		}
 	})
 	return c.storageContainerList
@@ -76,7 +81,7 @@ func (c *CachedConfigurationData) LakeContainerList() *resources.RoundRobinConta
 					UploadMethod:  ingestoptions.UploadMethodLake,
 				}
 			}
-			c.lakeContainerList = resources.NewRoundRobinContainerList(containers)
+			c.lakeContainerList = resources.NewContainerListWithHealth(containers, c.lakeHealth)
 		}
 	})
 	return c.lakeContainerList
@@ -197,8 +202,13 @@ func (c *DefaultConfigurationCache) refreshConfiguration(ctx context.Context) (*
 		}
 	}
 
+	configuration := NewCachedConfigurationData(resp)
+	if c.cache != nil {
+		configuration.storageHealth = c.cache.configuration.storageHealth
+		configuration.lakeHealth = c.cache.configuration.lakeHealth
+	}
 	c.cache = &cachedData{
-		configuration: NewCachedConfigurationData(resp),
+		configuration: configuration,
 		fetchedAt:     time.Now(),
 		refreshAfter:  refreshAfter,
 	}

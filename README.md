@@ -3,14 +3,14 @@
 - [About Azure Data Explorer](https://azure.microsoft.com/en-us/services/data-explorer/)
 - [Data Client documentation](https://godoc.org/github.com/Azure/azure-kusto-go/azkustodata)
 - [Ingest V2 Client documentation (Recommended)](https://pkg.go.dev/github.com/Azure/azure-kusto-go/azkustoingestv2)
-- [Ingest Client documentation (Legacy)](https://godoc.org/github.com/Azure/azure-kusto-go/azkustoingest)
+- [azkustoingest Client documentation](https://godoc.org/github.com/Azure/azure-kusto-go/azkustoingest)
 
 # Version 1.0.0-preview Released (BREAKING CHANGES)
 Version 1.0.0-preview introduced a significant change to the package structure, aligning Azure-Kusto-Go with all other Kusto SDKs structure.
 The original package, `github.com/Azure/azure-kusto-go` is no longer published.
 Instead, there are two new packages:
 - `github.com/Azure/azure-kusto-go/azkustodata` - for query and management commands.
-- `github.com/Azure/azure-kusto-go/azkustoingest` *(legacy)* - original ingestion client using Azure Storage SDK queues.
+- `github.com/Azure/azure-kusto-go/azkustoingest` - original ingestion client using Azure Storage SDK queues.
 - `github.com/Azure/azure-kusto-go/azkustoingestv2` *(recommended)* - next-generation ingestion client with HTTP-based REST APIs, managed streaming, and status tracking.
 
 For more information, see the [migration guide](MIGRATION.md) and [changelog](CHANGELOG.md)
@@ -23,7 +23,7 @@ Use `github.com/Azure/azure-kusto-go/azkustodata` in your application to:
 
 - Query Kusto/Azure Data Explorer clusters for rows, optionally into structs.
 
-Use `github.com/Azure/azure-kusto-go/azkustoingest` *(legacy)* in your application to:
+Use `github.com/Azure/azure-kusto-go/azkustoingest` in your application to:
 - Import data into Kusto from local file, Azure Blob Storage file, Stream, or an `io.Reader`.
 - **Note:** For new projects, prefer `azkustoingestv2` below.
 
@@ -354,21 +354,21 @@ This SDK provides two ingestion packages:
 
 | Package | Status | Description |
 |---------|--------|-------------|
-| `azkustoingestv2` | **Recommended** | Next-generation ingestion client with HTTP-based REST APIs, explicit source types, managed streaming, and operation status tracking. |
-| `azkustoingest` | Legacy | Original ingestion client using Azure Storage SDK queues. Still supported but not actively developed. |
+| `azkustoingestv2` | **Recommended** | Next-generation ingestion client with HTTP-based REST APIs, file/reader entry points, managed streaming, and operation status tracking. |
+| `azkustoingest` | Original | Original ingestion client using Azure Storage SDK queues. Still supported but not actively developed. |
 
 General ingestion documentation can be found [here](https://docs.microsoft.com/en-us/azure/kusto/management/data-ingestion/).
 
-##### V1 vs V2 API Comparison
+##### `azkustoingest` vs `azkustoingestv2` API Comparison
 
-| Feature | V1 (`azkustoingest`) | V2 (`azkustoingestv2`) |
+| Feature | `azkustoingest` | `azkustoingestv2` |
 |---------|---------------------|------------------------|
 | **Queued client** | `azkustoingest.New(connString)` | `azkustoingestv2.NewQueuedClient(dmURL, opts...)` |
 | **Streaming client** | `azkustoingest.NewStreaming(connString)` | `azkustoingestv2.NewStreamingClient(engineURL, opts...)` |
 | **Managed streaming** | `azkustoingest.NewManaged(connString)` | `azkustoingestv2.NewManagedStreamingClient(dmURL, engineURL, opts...)` |
-| **Ingest from file** | `in.FromFile(ctx, path, opts...)` | `client.Ingest(ctx, db, table, NewFileSource(...), props)` |
-| **Ingest from blob** | `in.FromFile(ctx, blobURL, opts...)` | `client.Ingest(ctx, db, table, NewBlobSource(...), props)` |
-| **Ingest from stream** | `in.FromReader(ctx, reader, opts...)` | `client.Ingest(ctx, db, table, NewStreamSource(...), props)` |
+| **Ingest from file** | `in.FromFile(ctx, path, opts...)` | `client.FromFile(ctx, path, opts...)` |
+| **Ingest from blob** | `in.FromFile(ctx, blobURL, opts...)` | `client.FromFile(ctx, blobURL, opts...)` |
+| **Ingest from stream** | `in.FromReader(ctx, reader, opts...)` | `client.FromReader(ctx, reader, opts...)` |
 | **Auth** | `ConnectionStringBuilder` | `WithTokenProvider(func)` option |
 | **Status tracking** | Limited | `GetOperationSummary` / `GetOperationDetails` |
 | **Queued transport** | Azure Storage SDK queues | HTTP-based REST APIs |
@@ -378,10 +378,10 @@ General ingestion documentation can be found [here](https://docs.microsoft.com/e
 #### Ingestion V2 — `azkustoingestv2` (Recommended)
 
 The `azkustoingestv2` package provides a redesigned ingestion client with:
-- **Explicit source types** — `FileSource`, `BlobSource`, `StreamSource` for clear, type-safe ingestion
-- **Unified `Ingest()` method** — Single method accepting typed sources instead of separate `FromFile`/`FromReader`/`FromBlob`
-- **HTTP-based REST APIs** — No dependency on Azure Storage SDK for queued ingestion
-- **Managed streaming** — Automatic fallback from streaming to queued ingestion on failure
+- **`azkustoingest`-style entry points** — `FromFile` for local paths/blob URIs and `FromReader` for `io.Reader`
+- **Option-based destinations** — `Database`/`Table` per call or `WithDefaultDatabase`/`WithDefaultTable` at construction
+- **HTTP-based REST submission** — Uses DM REST instead of Storage Queue; uploads still use Azure Storage SDKs
+- **Managed streaming** — Size-based routing and queued fallback after exhausted transient streaming retries; permanent errors are returned without fallback
 - **Operation status tracking** — `GetOperationSummary` and `GetOperationDetails` for monitoring
 
 ##### V2 Client types
@@ -390,58 +390,48 @@ The `azkustoingestv2` package provides a redesigned ingestion client with:
 |--------|-------------|-------------|
 | Queued | `azkustoingestv2.NewQueuedClient(dmURL, opts...)` | Uploads to blob then queues for batched ingestion. Most reliable for large volumes. |
 | Streaming | `azkustoingestv2.NewStreamingClient(engineURL, opts...)` | Directly streams data into the engine. Fast but limited by size. |
-| Managed Streaming | `azkustoingestv2.NewManagedStreamingClient(dmURL, engineURL, opts...)` | **Recommended.** Tries streaming first, automatically falls back to queued on failure. |
+| Managed Streaming | `azkustoingestv2.NewManagedStreamingClient(dmURL, engineURL, opts...)` | **Recommended.** Selects streaming or queued by size; falls back after exhausted transient streaming retries, not permanent errors. |
 
 ##### V2 Creating clients
 
 ```go
-import (
-    "github.com/Azure/azure-kusto-go/azkustoingestv2"
-    "github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
-)
+import "github.com/Azure/azure-kusto-go/azkustoingestv2"
 
 // Managed streaming client (recommended for production)
 client, err := azkustoingestv2.NewManagedStreamingClient(
     "https://ingest-mycluster.kusto.windows.net",  // DM endpoint
     "https://mycluster.kusto.windows.net",          // Engine endpoint
     azkustoingestv2.WithTokenProvider(tokenFunc),
+    azkustoingestv2.WithDefaultDatabase("database"),
+    azkustoingestv2.WithDefaultTable("table"),
 )
-
-// Queued-only client
-client, err := azkustoingestv2.NewQueuedClient(
-    "https://ingest-mycluster.kusto.windows.net",
-    azkustoingestv2.WithTokenProvider(tokenFunc),
-)
-
-// Streaming-only client
-client, err := azkustoingestv2.NewStreamingClient(
-    "https://mycluster.kusto.windows.net",
-    azkustoingestv2.WithTokenProvider(tokenFunc),
-)
-
+if err != nil {
+    log.Fatal(err)
+}
 defer client.Close()
 ```
 
 ##### V2 Ingestion from sources
 
-All V2 clients use a unified `Ingest(ctx, database, table, source, props)` method with typed sources:
+All V2 clients use `azkustoingest`-style source methods with V2-native options. The
+unshipped positional `Ingest` API has been replaced:
 
 ```go
 // Ingest from a local file
-source := ingestoptions.NewFileSource("data.csv", ingestoptions.FormatCSV)
-props := &ingestoptions.IngestRequestProperties{Format: ingestoptions.FormatCSV}
-resp, err := client.Ingest(ctx, "database", "table", source, props)
+resp, err := client.FromFile(ctx, "data.csv",
+    azkustoingestv2.Database("database"), azkustoingestv2.Table("table"),
+    azkustoingestv2.FileFormat(azkustoingestv2.CSV))
 
 // Ingest from a blob
-blobSource, _ := ingestoptions.NewBlobSource(
+resp, err = client.FromFile(ctx,
     "https://myaccount.blob.core.windows.net/container/data.json?sas=...",
-    ingestoptions.FormatJSON,
-)
-resp, err := client.Ingest(ctx, "database", "table", blobSource, props)
+    azkustoingestv2.Database("database"), azkustoingestv2.Table("table"),
+    azkustoingestv2.FileFormat(azkustoingestv2.JSON))
 
-// Ingest from a stream (io.ReadCloser)
-streamSource := ingestoptions.NewStreamSource(readCloser, ingestoptions.FormatCSV)
-resp, err := client.Ingest(ctx, "database", "table", streamSource, props)
+// Ingest from an io.Reader; readers remain caller-owned by default.
+resp, err = client.FromReader(ctx, reader,
+    azkustoingestv2.Database("database"), azkustoingestv2.Table("table"),
+    azkustoingestv2.FileFormat(azkustoingestv2.CSV))
 
 // resp.Kind tells you if streaming or queued was used (for managed streaming)
 ```
@@ -449,18 +439,22 @@ resp, err := client.Ingest(ctx, "database", "table", streamSource, props)
 ##### V2 Operation status tracking
 
 ```go
-// Get a summary of the ingestion operation
-summary, err := client.GetOperationSummary(ctx, resp.OperationID)
+// EnableTracking() must be supplied on the original queued request.
+op := &azkustoingestv2.IngestionOperation{
+    Database: "database", Table: "table",
+    OperationID: resp.Response.OperationID, IngestKind: resp.Kind,
+}
+summary, err := client.GetOperationSummary(ctx, op)
 
 // Get detailed per-shard status
-details, err := client.GetOperationDetails(ctx, resp.OperationID)
+details, err := client.GetOperationDetails(ctx, op)
 ```
 
 For full documentation, see the [azkustoingestv2 README](azkustoingestv2/README.md) and [samples](azkustoingestv2/samples/).
 
 ---
 
-#### Ingestion V1 — `azkustoingest` (Legacy)
+#### Ingestion — `azkustoingest`
 
 > **Note:** `azkustoingest` is the original ingestion package. For new projects, prefer `azkustoingestv2` above.
 

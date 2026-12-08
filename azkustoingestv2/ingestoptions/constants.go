@@ -16,9 +16,6 @@ const (
 	// StreamingMaxRequestBodySize is the maximum request body size for streaming ingestion (10 MB).
 	StreamingMaxRequestBodySize int64 = 10 * 1024 * 1024
 
-	// UploadContainerMaxDataSizeBytes is the default maximum data size for blob upload operations (4 GB).
-	UploadContainerMaxDataSizeBytes int64 = 4 * 1024 * 1024 * 1024
-
 	// UploadContainerMaxConcurrency is the default maximum concurrency for blob upload operations.
 	UploadContainerMaxConcurrency = 4
 
@@ -67,21 +64,16 @@ var IngestRetryPolicyCustomIntervals = []time.Duration{1 * time.Second, 3 * time
 
 // Managed streaming policy defaults.
 const (
-	// ManagedStreamingContinueWhenUnavailableDefault controls whether the client falls back
-	// to queued ingestion when streaming is unavailable. When false, the client will fail.
-	ManagedStreamingContinueWhenUnavailableDefault = false
+	// ManagedStreamingDataSizeFactorDefault selects queued ingestion above 4 MiB
+	// (0.4 times StreamingMaxRequestBodySize), without changing direct streaming.
+	ManagedStreamingDataSizeFactorDefault = 0.4
 
-	// ManagedStreamingDataSizeFactorDefault is the factor used to determine the size threshold
-	// for queued ingestion (1.0 = no adjustment).
-	ManagedStreamingDataSizeFactorDefault = 1.0
+	// ManagedStreamingRetryRandomizationFactor applies +/-50% jitter,
+	// matching the azkustoingest module.
+	ManagedStreamingRetryRandomizationFactor = 0.5
 
-	// ManagedStreamingThrottleBackoff is how long to use queued ingestion after streaming is throttled.
-	ManagedStreamingThrottleBackoff = 10 * time.Second
-
-	// ManagedStreamingResumeTime is how long to use queued ingestion after streaming becomes unavailable.
-	ManagedStreamingResumeTime = 15 * time.Minute
-
-	// ManagedStreamingRetryJitter is the maximum jitter to add to retry delays.
+	// ManagedStreamingRetryJitter is retained for source compatibility.
+	// Deprecated: managed streaming uses ManagedStreamingRetryRandomizationFactor instead.
 	ManagedStreamingRetryJitter = 1 * time.Second
 )
 
@@ -107,6 +99,4 @@ const (
 	HeaderMSVersion                  = "x-ms-version"
 	HeaderConnection                 = "Connection"
 	HeaderAccept                     = "Accept"
-	HeaderMSS2SActorAuthorization    = "x-ms-s2s-actor-authorization"
-	HeaderMSFabricS2SAccessContext   = "x-ms-fabric-s2s-access-context"
 )

@@ -78,7 +78,7 @@ func TestManagedStreamingRetriesHTTPTransientErrors(t *testing.T) {
 			defer cancel()
 			source := ingestoptions.NewStreamSource(io.NopCloser(strings.NewReader("a,b\n1,2\n")), ingestoptions.FormatCSV)
 			t.Cleanup(func() { _ = source.Close() })
-			response, err := client.Ingest(ctx, "db", "table", source, nil)
+			response, err := client.ingestSource(ctx, "db", "table", source, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -129,7 +129,6 @@ func TestManagedStreamingReturnsPermanentErrorsWithoutFallback(t *testing.T) {
 				}))
 				defer server.Close()
 				p := &managedErrorPolicy{ManagedStreamingPolicy: policy.NewDefaultManagedStreamingPolicy(
-					policy.WithContinueWhenUnavailable(true),
 					policy.WithPolicyRetryPolicy(ingestoptions.NewSimpleRetryPolicy(0, 3)),
 				)}
 				client, err := NewManagedStreamingClient(server.URL, server.URL, withManagedStreamingPolicy(p))
@@ -151,7 +150,7 @@ func TestManagedStreamingReturnsPermanentErrorsWithoutFallback(t *testing.T) {
 						t.Cleanup(func() { _ = local.Close() })
 						source = local
 					}
-					response, err := client.Ingest(ctx, "db", "table", source, nil)
+					response, err := client.ingestSource(ctx, "db", "table", source, nil)
 					if response != nil || err == nil || !isPermError(err) || extractStatusCode(err) != tc.status {
 						t.Fatalf("expected original permanent HTTP %d error, got response=%v err=%v", tc.status, response, err)
 					}
@@ -169,6 +168,92 @@ func TestManagedStreamingReturnsPermanentErrorsWithoutFallback(t *testing.T) {
 				if attempts.Load() != wantAttempts || dmRequests.Load() != 0 || len(p.failures) != int(wantAttempts) {
 					t.Fatalf("expected %d streaming attempts and no DM calls; got streaming=%d DM=%d callbacks=%d",
 						wantAttempts, attempts.Load(), dmRequests.Load(), len(p.failures))
+				}
+			})
+		}
+	}
+}
+
+func TestManagedStreamingAttemptsStreamingAfterQueuedFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		message string
+	}{
+		{"throttled", http.StatusTooManyRequests, "Too many requests"},
+		{"table-configuration", http.StatusServiceUnavailable, "incompatible update policy"},
+		{"streaming-off", http.StatusServiceUnavailable, "streaming ingestion is disabled"},
+	} {
+		for _, blob := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/blob=%t", tc.name, blob), func(t *testing.T) {
+				var attempts, submissions atomic.Int32
+				var server *httptest.Server
+				server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if _, err := io.Copy(io.Discard, r.Body); err != nil {
+						t.Error(err)
+					}
+					w.Header().Set("Content-Type", "application/json")
+					switch r.URL.Path {
+					case "/v1/rest/ingest/db/table":
+						if attempts.Add(1) <= 2 {
+							w.WriteHeader(tc.status)
+							_, _ = fmt.Fprintf(w, `{"error":{"code":"Transient","message":%q,"@permanent":false}}`, tc.message)
+							return
+						}
+						_, _ = io.WriteString(w, `{}`)
+					case "/v1/rest/ingestion/configuration":
+						_, _ = fmt.Fprintf(w, `{"containerSettings":{"lakeFolders":[{"path":%q}]},"ingestionSettings":{"maxBlobsPerBatch":70}}`,
+							server.URL+"/workspace/lakehouse/Files/Ingestions")
+					case "/v1/rest/ingestion/queued/db/table":
+						submissions.Add(1)
+						_, _ = io.WriteString(w, `{"ingestionOperationId":"fallback-operation"}`)
+					default:
+						if !strings.HasPrefix(r.URL.Path, "/workspace/") {
+							t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+							w.WriteHeader(http.StatusBadRequest)
+							return
+						}
+						w.Header().Set("ETag", `"uploaded"`)
+						w.Header().Set("Last-Modified", time.Now().UTC().Format(http.TimeFormat))
+						switch r.URL.Query().Get("action") {
+						case "append":
+							w.WriteHeader(http.StatusAccepted)
+						case "flush":
+							w.WriteHeader(http.StatusOK)
+						default:
+							w.WriteHeader(http.StatusCreated)
+						}
+					}
+				}))
+				defer server.Close()
+				p := policy.NewDefaultManagedStreamingPolicy(
+					policy.WithPolicyRetryPolicy(ingestoptions.NewSimpleRetryPolicy(0, 2)))
+				client, err := NewManagedStreamingClient(server.URL, server.URL, withManagedStreamingPolicy(p))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = client.Close() })
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				for _, kind := range []ingestoptions.IngestKind{ingestoptions.IngestKindQueued, ingestoptions.IngestKindStreaming} {
+					var source ingestoptions.IngestionSource
+					if blob {
+						source, err = ingestoptions.NewBlobSource("https://storage.example/data.csv", ingestoptions.FormatCSV)
+						if err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						source = ingestoptions.NewStreamSource(io.NopCloser(strings.NewReader("a,b\n1,2\n")),
+							ingestoptions.FormatCSV, ingestoptions.WithLeaveOpen(false))
+					}
+					result, err := client.ingestSource(ctx, "db", "table", source, nil)
+					if err != nil || result == nil || result.Kind != kind {
+						t.Fatalf("expected ingestion kind %v, got result=%v err=%v", kind, result, err)
+					}
+				}
+				if attempts.Load() != 3 || submissions.Load() != 1 {
+					t.Fatalf("expected streaming retries, one queued fallback, then a fresh streaming attempt; streaming=%d queued=%d",
+						attempts.Load(), submissions.Load())
 				}
 			})
 		}

@@ -6,6 +6,8 @@ package test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +17,59 @@ import (
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/config"
 )
+
+// Exercise the public file/reader entry points while preserving existing source fixtures.
+func ingestTestSource(client azkustoingestv2.IngestClient, ctx context.Context, database, table string, source ingestoptions.IngestionSource, props *ingestoptions.IngestRequestProperties) (*ingestoptions.ExtendedIngestResponse, error) {
+	format := source.Format()
+	if props != nil && props.Format != ingestoptions.FormatUnknown {
+		format = props.Format
+	}
+	options := []azkustoingestv2.FileOption{
+		azkustoingestv2.Database(database),
+		azkustoingestv2.Table(table),
+		azkustoingestv2.RequestProperties(props),
+		azkustoingestv2.FileFormat(format),
+		azkustoingestv2.CompressionType(source.CompressionType()),
+		azkustoingestv2.WithSourceID(source.SourceID()),
+	}
+	switch s := source.(type) {
+	case *ingestoptions.BlobSource:
+		return client.FromFile(ctx, s.BlobPath(), append(options, azkustoingestv2.RawDataSize(s.BlobExactSize))...)
+	case *ingestoptions.FileSource:
+		if !s.ShouldCompress() {
+			options = append(options, azkustoingestv2.DontCompress())
+		}
+		return client.FromFile(ctx, s.Path(), options...)
+	case ingestoptions.LocalSource:
+		reader, err := s.Data()
+		if err != nil {
+			return nil, err
+		}
+		if !s.ShouldCompress() {
+			options = append(options, azkustoingestv2.DontCompress())
+		}
+		wrapped := fixtureSourceReader{Reader: reader, source: source}
+		var input io.Reader = wrapped
+		if seeker, ok := reader.(io.Seeker); ok {
+			input = fixtureSeekReader{fixtureSourceReader: wrapped, Seeker: seeker}
+		}
+		return client.FromReader(ctx, input, append(options, azkustoingestv2.WithLeaveOpen(false))...)
+	default:
+		return nil, fmt.Errorf("unsupported source fixture %T", source)
+	}
+}
+
+type fixtureSourceReader struct {
+	io.Reader
+	source io.Closer
+}
+
+func (s fixtureSourceReader) Close() error { return s.source.Close() }
+
+type fixtureSeekReader struct {
+	fixtureSourceReader
+	io.Seeker
+}
 
 // createTempCSVFile creates a temp CSV file and returns its path.
 // The file is automatically cleaned up when the test completes.

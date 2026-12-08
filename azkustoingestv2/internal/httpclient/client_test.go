@@ -59,34 +59,6 @@ func TestBaseClient_HeadersSet(t *testing.T) {
 	}
 }
 
-func TestBaseClient_S2SHeaders(t *testing.T) {
-	var capturedHeaders http.Header
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		capturedHeaders = r.Header.Clone()
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer server.Close()
-
-	client := NewBaseClient(
-		nil,
-		nil,
-		WithHTTPClient(server.Client()),
-		WithS2STokenProvider(func(ctx context.Context) (*ingestoptions.S2SToken, error) {
-			return &ingestoptions.S2SToken{Scheme: "Bearer", Token: "s2s-token"}, nil
-		}),
-		WithS2SFabricAccessContext("fabric-context"),
-	)
-
-	_, err := client.Do(context.Background(), "GET", server.URL, nil, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	assertHeader(t, capturedHeaders, ingestoptions.HeaderMSS2SActorAuthorization, "Bearer s2s-token")
-	assertHeader(t, capturedHeaders, ingestoptions.HeaderMSFabricS2SAccessContext, "fabric-context")
-}
-
 func TestBaseClient_RequestHeadersArePerRequest(t *testing.T) {
 	requests := make(chan http.Header, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -98,10 +70,6 @@ func TestBaseClient_RequestHeadersArePerRequest(t *testing.T) {
 		func(context.Context) (string, error) { return "test-token", nil },
 		ingestoptions.NewClientDetails("myApp", "myUser", "1.0.0"),
 		WithHTTPClient(server.Client()),
-		WithS2STokenProvider(func(context.Context) (*ingestoptions.S2SToken, error) {
-			return &ingestoptions.S2SToken{Scheme: "Bearer", Token: "s2s-token"}, nil
-		}),
-		WithS2SFabricAccessContext("fabric-context"),
 	)
 	response, err := client.DoWithHeaders(context.Background(), "POST", server.URL,
 		strings.NewReader("payload"), "application/octet-stream",
@@ -114,8 +82,6 @@ func TestBaseClient_RequestHeadersArePerRequest(t *testing.T) {
 	assertHeader(t, headers, "Content-Encoding", "gzip")
 	assertHeader(t, headers, "Authorization", "Bearer test-token")
 	assertHeader(t, headers, ingestoptions.HeaderMSApp, "myApp")
-	assertHeader(t, headers, ingestoptions.HeaderMSS2SActorAuthorization, "Bearer s2s-token")
-	assertHeader(t, headers, ingestoptions.HeaderMSFabricS2SAccessContext, "fabric-context")
 
 	response, err = client.Do(context.Background(), "GET", server.URL, nil, "")
 	if err != nil {
@@ -256,17 +222,13 @@ func TestBaseClientValidatesEndpointBeforeAuthentication(t *testing.T) {
 		{"explicit-bypass", "https://custom.example", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var tokenCalled, s2sCalled, transportCalled bool
+			var tokenCalled, transportCalled bool
 			client := NewBaseClient(
 				func(context.Context) (string, error) {
 					tokenCalled = true
 					return "token", nil
 				}, nil,
 				WithSkipSecurityChecks(tc.skip),
-				WithS2STokenProvider(func(context.Context) (*ingestoptions.S2SToken, error) {
-					s2sCalled = true
-					return &ingestoptions.S2SToken{Scheme: "Bearer", Token: "actor-token"}, nil
-				}),
 				WithHTTPClient(&http.Client{Transport: endpointTransport(func(req *http.Request) (*http.Response, error) {
 					transportCalled = true
 					assertHeader(t, req.Header, "Authorization", "Bearer token")
@@ -290,9 +252,9 @@ func TestBaseClientValidatesEndpointBeforeAuthentication(t *testing.T) {
 					t.Fatalf("expected permanent client error, got %v", err)
 				}
 			}
-			if tokenCalled != !tc.wantErr || s2sCalled != !tc.wantErr || transportCalled != !tc.wantErr {
-				t.Fatalf("unexpected authentication/transport calls: token=%v, s2s=%v, transport=%v",
-					tokenCalled, s2sCalled, transportCalled)
+			if tokenCalled != !tc.wantErr || transportCalled != !tc.wantErr {
+				t.Fatalf("unexpected authentication/transport calls: token=%v, transport=%v",
+					tokenCalled, transportCalled)
 			}
 		})
 	}

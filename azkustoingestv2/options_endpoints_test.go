@@ -73,15 +73,15 @@ func TestFactoriesCorrectEndpointRequests(t *testing.T) {
 	)
 	for _, factory := range []struct {
 		name string
-		new  func(string, string, ...ClientOption) (IngestClient, error)
+		new  func(string, string, ...ClientOption) (sourceIngestClient, error)
 	}{
-		{"queued", func(dm, _ string, opts ...ClientOption) (IngestClient, error) {
+		{"queued", func(dm, _ string, opts ...ClientOption) (sourceIngestClient, error) {
 			return NewQueuedClient(dm, opts...)
 		}},
-		{"streaming", func(_, engine string, opts ...ClientOption) (IngestClient, error) {
+		{"streaming", func(_, engine string, opts ...ClientOption) (sourceIngestClient, error) {
 			return NewStreamingClient(engine, opts...)
 		}},
-		{"managed", func(dm, engine string, opts ...ClientOption) (IngestClient, error) {
+		{"managed", func(dm, engine string, opts ...ClientOption) (sourceIngestClient, error) {
 			return NewManagedStreamingClient(dm, engine, opts...)
 		}},
 	} {
@@ -161,7 +161,7 @@ func TestFactoriesCorrectEndpointRequests(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := client.Ingest(context.Background(), "db", "table", source, nil); err != nil {
+				if _, err := client.ingestSource(context.Background(), "db", "table", source, nil); err != nil {
 					t.Fatal(err)
 				}
 				if queued.Load() != (factory.name != "streaming") || streamed.Load() != (factory.name != "queued") {
@@ -183,15 +183,15 @@ func TestEndpointCorrectionOptOutStillValidatesTrust(t *testing.T) {
 func TestFactoriesValidateEndpoints(t *testing.T) {
 	for _, factory := range []struct {
 		name string
-		new  func(string, ...ClientOption) (IngestClient, error)
+		new  func(string, ...ClientOption) (sourceIngestClient, error)
 	}{
-		{"queued", func(endpoint string, opts ...ClientOption) (IngestClient, error) {
+		{"queued", func(endpoint string, opts ...ClientOption) (sourceIngestClient, error) {
 			return NewQueuedClient(endpoint, opts...)
 		}},
-		{"streaming", func(endpoint string, opts ...ClientOption) (IngestClient, error) {
+		{"streaming", func(endpoint string, opts ...ClientOption) (sourceIngestClient, error) {
 			return NewStreamingClient(endpoint, opts...)
 		}},
-		{"managed", func(endpoint string, opts ...ClientOption) (IngestClient, error) {
+		{"managed", func(endpoint string, opts ...ClientOption) (sourceIngestClient, error) {
 			return NewManagedStreamingClient(endpoint, endpoint, opts...)
 		}},
 	} {

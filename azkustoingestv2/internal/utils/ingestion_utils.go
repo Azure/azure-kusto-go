@@ -45,8 +45,8 @@ func BuildIngestionMessage(
 		if props.IgnoreFirstRecord {
 			msg["IgnoreFirstRecord"] = true
 		}
-		if len(props.IngestIfNotExists) > 0 {
-			msg["IngestIfNotExists"] = props.IngestIfNotExists
+		if len(props.IfNotExists) > 0 {
+			msg["IngestIfNotExists"] = props.IfNotExists
 		}
 		if len(props.Tags) > 0 {
 			msg["Tags"] = props.Tags
@@ -54,18 +54,15 @@ func BuildIngestionMessage(
 		if len(props.DropByTags) > 0 {
 			msg["DropByTags"] = props.DropByTags
 		}
-		if len(props.IngestByTags) > 0 {
-			msg["IngestByTags"] = props.IngestByTags
-		}
 		if props.CreationTime != "" {
 			msg["CreationTime"] = props.CreationTime
 		}
 		if props.ValidationPolicy != nil {
-			msg["ValidationPolicy"] = fmt.Sprintf(
-				`{"ValidationOptions":%q,"ValidationImplications":%q}`,
-				props.ValidationPolicy.ValidationOptions,
-				props.ValidationPolicy.ValidationImplications,
-			)
+			data, err := json.Marshal(props.ValidationPolicy)
+			if err != nil {
+				return nil, fmt.Errorf("failed to serialize validation policy: %w", err)
+			}
+			msg["ValidationPolicy"] = string(data)
 		}
 	}
 

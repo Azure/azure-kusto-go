@@ -83,7 +83,6 @@ func newTestUploader(t *testing.T, method ingestoptions.UploadMethod, paths []st
 	})}
 	opts := []ManagedUploaderOption{
 		WithUploaderConfigCache(cache),
-		WithUploaderRetryPolicy(ingestoptions.NewSimpleRetryPolicy(0, 2)),
 	}
 	u, err := NewManagedUploader(append(opts, options...)...)
 	if err != nil {
@@ -279,13 +278,8 @@ func TestOneLakeAuthentication(t *testing.T) {
 			}))
 			defer server.Close()
 			scopes := make(chan []string, 16)
-			var tokenCalls atomic.Int32
-			provider := func(context.Context) (*ingestoptions.S2SToken, error) {
-				return &ingestoptions.S2SToken{Scheme: "Bearer", Token: fmt.Sprintf("actor-%d", tokenCalls.Add(1))}, nil
-			}
 			opts := []ManagedUploaderOption{
 				WithUploaderHTTPClient(server.Client()),
-				WithUploaderFabricPrivateLink(provider, "workspace-context"),
 			}
 			target := server.URL + "/workspace/lakehouse/Files/Ingestions"
 			if mode != "anonymous" {
@@ -300,20 +294,11 @@ func TestOneLakeAuthentication(t *testing.T) {
 				t.Fatal(err)
 			}
 			count := len(requests)
-			if count < 3 || int(tokenCalls.Load()) != count {
-				t.Fatalf("S2S provider was not called per request: calls=%d requests=%d", tokenCalls.Load(), count)
+			if count < 3 {
+				t.Fatalf("expected OneLake create, append and flush requests, got %d", count)
 			}
-			seenTokens := make(map[string]bool)
 			for len(requests) > 0 {
 				req := <-requests
-				token := req.headers.Get(ingestoptions.HeaderMSS2SActorAuthorization)
-				if !strings.HasPrefix(token, "Bearer actor-") || seenTokens[token] {
-					t.Errorf("missing or reused S2S token: %q", token)
-				}
-				seenTokens[token] = true
-				if req.headers.Get(ingestoptions.HeaderMSFabricS2SAccessContext) != "workspace-context" {
-					t.Error("missing access context")
-				}
 				if mode == "credential" {
 					if req.headers.Get("Authorization") != "Bearer storage-token" || req.query.Has("sig") {
 						t.Error("TokenCredential did not take precedence over SAS")
@@ -334,29 +319,39 @@ func TestOneLakeAuthentication(t *testing.T) {
 	}
 }
 
-func TestUploadRetryRewindsAndRecompresses(t *testing.T) {
+func TestUploadRetryRewindsToZeroAndRecompresses(t *testing.T) {
+	payload := "name\nAlice\n"
+	const skipped = "skip"
 	requests := make(chan uploadRequest, 16)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/first/") {
-			_, _ = io.Copy(io.Discard, r.Body)
+			reader, err := gzip.NewReader(r.Body)
+			if err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			body, err := io.ReadAll(reader)
+			_ = reader.Close()
+			if err != nil || string(body) != payload {
+				t.Errorf("first attempt ignored the initial position: %q, %v", body, err)
+			}
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
 		recordUpload(t, requests, w, r)
 	}))
 	defer server.Close()
-	payload := "name\nAlice\n"
-	u := newTestUploader(t, ingestoptions.UploadMethodStorage, []string{server.URL + "/first", server.URL + "/second"},
-		WithUploaderMaxDataSize(int64(len(payload))))
+	u := newTestUploader(t, ingestoptions.UploadMethodStorage, []string{server.URL + "/first", server.URL + "/second"})
 	reader, err := os.CreateTemp(t.TempDir(), "retry-*.csv")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = reader.Close() })
-	if _, err := reader.WriteString("skip" + payload); err != nil {
+	if _, err := reader.WriteString(skipped + payload); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reader.Seek(4, io.SeekStart); err != nil {
+	if _, err := reader.Seek(int64(len(skipped)), io.SeekStart); err != nil {
 		t.Fatal(err)
 	}
 	source := ingestoptions.NewStreamSource(reader, ingestoptions.FormatCSV)
@@ -376,8 +371,8 @@ func TestUploadRetryRewindsAndRecompresses(t *testing.T) {
 			}
 			body, err := io.ReadAll(reader)
 			_ = reader.Close()
-			if err != nil || string(body) != payload {
-				t.Fatalf("retry uploaded incomplete data: %q, %v", body, err)
+			if err != nil || string(body) != skipped+payload {
+				t.Fatalf("retry did not upload from offset zero: %q, %v", body, err)
 			}
 			return
 		}
@@ -385,7 +380,214 @@ func TestUploadRetryRewindsAndRecompresses(t *testing.T) {
 	t.Fatal("retry did not transfer data")
 }
 
-func TestUploadFailuresAreNotReportedAsSuccess(t *testing.T) {
+func TestUploadStorageErrorsCycleContainers(t *testing.T) {
+	for _, method := range []ingestoptions.UploadMethod{ingestoptions.UploadMethodStorage, ingestoptions.UploadMethodLake} {
+		for _, status := range []int{http.StatusForbidden, http.StatusTooManyRequests} {
+			for _, recover := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/status=%d/recover=%t", method, status, recover), func(t *testing.T) {
+					const payload = "name\nAlice\n"
+					requests := make(chan uploadRequest, 16)
+					var failures atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						dataRequest := method == ingestoptions.UploadMethodStorage || r.URL.Query().Get("action") == "append"
+						if dataRequest && (!recover || strings.HasPrefix(r.URL.Path, "/first/")) {
+							if _, err := io.Copy(io.Discard, r.Body); err != nil {
+								t.Error(err)
+							}
+							failures.Add(1)
+							w.WriteHeader(status)
+							return
+						}
+						recordUpload(t, requests, w, r)
+			}))
+			defer server.Close()
+					u := newTestUploader(t, method, []string{server.URL + "/first", server.URL + "/second"})
+					source := ingestoptions.NewStreamSource(seekableUploadReader{bytes.NewReader([]byte(payload))}, ingestoptions.FormatCSV)
+			blob, err := u.Upload(context.Background(), source)
+					if !recover {
+						var storageErr *azcore.ResponseError
+						if blob != nil || !errors.As(err, &storageErr) || storageErr.StatusCode != status || failures.Load() != 2 {
+							t.Fatalf("retry exhaustion lost the storage error or returned success: blob=%v err=%v failures=%d",
+								blob, err, failures.Load())
+						}
+						return
+					}
+					if err != nil || blob == nil || !strings.Contains(blob.BlobPath(), "/second/") || failures.Load() != 1 {
+						t.Fatalf("did not recover using the next upload target: blob=%v err=%v failures=%d",
+							blob, err, failures.Load())
+					}
+					var uploaded []byte
+					for len(requests) > 0 {
+						req := <-requests
+						if !strings.HasPrefix(req.path, "/second/") {
+							continue
+						}
+						if req.query.Get("comp") == "block" ||
+							method == ingestoptions.UploadMethodStorage && req.query.Get("comp") == "" ||
+							req.query.Get("action") == "append" {
+							uploaded = append(uploaded, req.body...)
+						}
+					}
+					reader, err := gzip.NewReader(bytes.NewReader(uploaded))
+					if err != nil {
+						t.Fatal(err)
+					}
+					body, err := io.ReadAll(reader)
+					_ = reader.Close()
+					if err != nil || string(body) != payload {
+						t.Fatalf("retry did not preserve the complete payload: body=%q err=%v", body, err)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestUploadRetryLimitsMatchV1(t *testing.T) {
+	for _, method := range []ingestoptions.UploadMethod{ingestoptions.UploadMethodStorage, ingestoptions.UploadMethodLake} {
+		for _, tc := range []struct {
+			name         string
+			destinations int
+			wantAttempts int
+		}{
+			{"one-destination", 1, 1},
+			{"two-destinations", 2, 2},
+			{"three-destinations", 3, 3},
+			{"four-destinations", 4, 3},
+		} {
+			t.Run(method.String()+"/"+tc.name, func(t *testing.T) {
+				paths := make([]string, tc.destinations)
+				for i := range paths {
+					paths[i] = fmt.Sprintf("https://example.test/workspace/destination%d", i)
+				}
+				u := newTestUploader(t, method, paths)
+				var calls []string
+				u.clientOptions.Transport = uploadTransportFunc(func(r *http.Request) (*http.Response, error) {
+					calls = append(calls, r.URL.Path)
+					return &http.Response{
+						StatusCode: http.StatusForbidden,
+						Header:     make(http.Header),
+						Body:       http.NoBody,
+						Request:    r,
+					}, nil
+				})
+				source := ingestoptions.NewStreamSource(seekableUploadReader{bytes.NewReader([]byte("data"))}, ingestoptions.FormatParquet)
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				blob, err := u.Upload(ctx, source)
+			var responseError *azcore.ResponseError
+			if blob != nil || !errors.As(err, &responseError) || responseError.StatusCode != http.StatusForbidden {
+					t.Fatalf("last storage error was not preserved: blob=%v err=%v", blob, err)
+			}
+				if len(calls) != tc.wantAttempts {
+					t.Fatalf("got %d attempts, want %d: %v", len(calls), tc.wantAttempts, calls)
+				}
+				for i, path := range calls {
+					if !strings.HasPrefix(path, fmt.Sprintf("/workspace/destination%d/", i)) {
+						t.Fatalf("attempt %d revisited or skipped a destination: %s", i+1, path)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestUploadHealthDeprioritizesFailedDestination(t *testing.T) {
+	for _, method := range []ingestoptions.UploadMethod{ingestoptions.UploadMethodStorage, ingestoptions.UploadMethodLake} {
+		t.Run(method.String(), func(t *testing.T) {
+			var failedCalls atomic.Int32
+			failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				failedCalls.Add(1)
+				w.WriteHeader(http.StatusForbidden)
+			}))
+			defer failing.Close()
+			requests := make(chan uploadRequest, 32)
+			healthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				recordUpload(t, requests, w, r)
+			}))
+			defer healthy.Close()
+			u := newTestUploader(t, method, []string{failing.URL + "/first", healthy.URL + "/second"})
+			for range 4 {
+				source := ingestoptions.NewStreamSource(seekableUploadReader{bytes.NewReader([]byte("data"))}, ingestoptions.FormatCSV)
+				blob, err := u.Upload(t.Context(), source)
+				if err != nil || blob == nil || !strings.HasPrefix(blob.BlobPath(), healthy.URL+"/") {
+					t.Fatalf("healthy destination did not succeed: blob=%v err=%v", blob, err)
+				}
+				for len(requests) > 0 {
+					<-requests
+				}
+			}
+			if failedCalls.Load() != 1 {
+				t.Fatalf("new uploads continued starting at the unhealthy destination: calls=%d", failedCalls.Load())
+			}
+		})
+	}
+}
+
+func TestUploadHealthDoesNotMixBlobAndOneLake(t *testing.T) {
+	for _, method := range []ingestoptions.UploadMethod{ingestoptions.UploadMethodDefault, ingestoptions.UploadMethodStorage, ingestoptions.UploadMethodLake} {
+		for _, preference := range []string{"Lake", "Storage"} {
+			t.Run(fmt.Sprintf("%s/preference=%s", method, preference), func(t *testing.T) {
+				response := &config.ConfigurationResponse{ContainerSettings: &config.ContainerSettings{
+					PreferredUploadMethod: preference,
+					Containers: []config.ContainerInfo{
+						{Path: "https://first.example/blob"},
+						{Path: "https://second.example/blob"},
+					},
+					LakeFolders: []config.ContainerInfo{
+						{Path: "https://first.example/workspace/first"},
+						{Path: "https://first.example/workspace/second"},
+					},
+				}}
+				cached := config.NewCachedConfigurationData(response)
+				u, err := NewManagedUploader(WithUploaderConfigCache(cachedUploadConfig{cached}),
+					WithUploaderUploadMethod(method))
+				if err != nil {
+					t.Fatal(err)
+				}
+				u.clientOptions.Retry.MaxRetries = -1
+				var calls []string
+				u.clientOptions.Transport = uploadTransportFunc(func(r *http.Request) (*http.Response, error) {
+					calls = append(calls, r.URL.Host+r.URL.Path)
+					return &http.Response{StatusCode: http.StatusForbidden, Header: make(http.Header),
+						Body: http.NoBody, Request: r}, nil
+				})
+				effective := method
+				if effective == ingestoptions.UploadMethodDefault {
+					effective = ingestoptions.UploadMethodStorage
+					if preference == "Lake" {
+						effective = ingestoptions.UploadMethodLake
+					}
+				}
+				var selected, untouched = cached.StorageContainerList(), cached.LakeContainerList()
+				prefix := "/blob/"
+				if effective == ingestoptions.UploadMethodLake {
+					selected, untouched = untouched, selected
+					prefix = "/workspace/"
+				}
+				// Preexisting failures in the selected type must not switch the upload type.
+				selected.ReportResult(selected.Get(0), false)
+				selected.ReportResult(selected.Get(1), false)
+				source := ingestoptions.NewStreamSource(seekableUploadReader{bytes.NewReader([]byte("data"))}, ingestoptions.FormatParquet)
+				blob, err := u.Upload(t.Context(), source)
+				if blob != nil || err == nil || len(calls) != 2 {
+					t.Fatalf("expected two failing attempts within the selected type: blob=%v err=%v calls=%v", blob, err, calls)
+				}
+				for _, path := range calls {
+					if !strings.Contains(path, prefix) {
+						t.Fatalf("retry switched upload type: effective=%s request=%s", effective, path)
+					}
+				}
+				if untouched.Ranked()[0] != untouched.Get(0) {
+					t.Fatal("selected upload type changed the other type's health or counter")
+			}
+		})
+	}
+}
+}
+
+func TestUploadNonSeekableStorageErrorsAreNotReportedAsSuccess(t *testing.T) {
 	for _, method := range []ingestoptions.UploadMethod{ingestoptions.UploadMethodStorage, ingestoptions.UploadMethodLake} {
 		t.Run(method.String(), func(t *testing.T) {
 			var calls atomic.Int32
@@ -402,33 +604,7 @@ func TestUploadFailuresAreNotReportedAsSuccess(t *testing.T) {
 				t.Fatalf("expected preserved upload error, got blob=%v err=%v", blob, err)
 			}
 			if calls.Load() != 1 {
-				t.Errorf("permanent failure was retried %d times", calls.Load())
-			}
-		})
-	}
-}
-
-func TestOneLakeTokenProviderFailure(t *testing.T) {
-	want := errors.New("S2S unavailable")
-	for _, nilToken := range []bool{false, true} {
-		t.Run(fmt.Sprint(nilToken), func(t *testing.T) {
-			var calls atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				calls.Add(1)
-				w.WriteHeader(http.StatusCreated)
-			}))
-			defer server.Close()
-			u := newTestUploader(t, ingestoptions.UploadMethodLake, []string{server.URL + "/workspace/folder"},
-				WithUploaderFabricPrivateLink(func(context.Context) (*ingestoptions.S2SToken, error) {
-					if nilToken {
-						return nil, nil
-					}
-					return nil, want
-				}, "workspace-context"))
-			source := ingestoptions.NewStreamSource(io.NopCloser(strings.NewReader("data")), ingestoptions.FormatParquet)
-			blob, err := u.Upload(context.Background(), source)
-			if blob != nil || err == nil || !nilToken && !errors.Is(err, want) || calls.Load() != 0 {
-				t.Fatalf("invalid S2S token was not rejected: blob=%v err=%v requests=%d", blob, err, calls.Load())
+				t.Errorf("non-seekable stream failure was retried %d times", calls.Load())
 			}
 		})
 	}
@@ -451,42 +627,6 @@ func TestUploadNonSeekableFailureDoesNotRetryConsumedData(t *testing.T) {
 	}
 }
 
-func TestOneLakeS2STokenRefreshedOnSDKRetry(t *testing.T) {
-	requests := make(chan string, 16)
-	var calls, tokenCalls atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests <- r.Header.Get(ingestoptions.HeaderMSS2SActorAuthorization)
-		if calls.Add(1) == 1 {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		switch r.URL.Query().Get("action") {
-		case "append":
-			w.WriteHeader(http.StatusAccepted)
-		case "flush":
-			w.WriteHeader(http.StatusOK)
-		default:
-			w.WriteHeader(http.StatusCreated)
-		}
-	}))
-	defer server.Close()
-	u := newTestUploader(t, ingestoptions.UploadMethodLake, []string{server.URL + "/workspace/folder"},
-		WithUploaderFabricPrivateLink(func(context.Context) (*ingestoptions.S2SToken, error) {
-			return &ingestoptions.S2SToken{Scheme: "Bearer", Token: fmt.Sprint(tokenCalls.Add(1))}, nil
-		}, "workspace-context"))
-	u.clientOptions.Retry = policy.RetryOptions{MaxRetries: 1, RetryDelay: time.Millisecond, MaxRetryDelay: time.Millisecond}
-	source := ingestoptions.NewStreamSource(io.NopCloser(strings.NewReader("data")), ingestoptions.FormatParquet)
-	if _, err := u.Upload(context.Background(), source); err != nil {
-		t.Fatal(err)
-	}
-	if len(requests) != 4 || tokenCalls.Load() != 4 {
-		t.Fatalf("unexpected requests or provider calls: %d / %d", len(requests), tokenCalls.Load())
-	}
-	if first, second := <-requests, <-requests; first == second {
-		t.Errorf("retry reused S2S token %q", first)
-	}
-}
-
 type uploadTransportFunc func(*http.Request) (*http.Response, error)
 
 func (f uploadTransportFunc) Do(req *http.Request) (*http.Response, error) { return f(req) }
@@ -496,7 +636,7 @@ func TestUploadCancellation(t *testing.T) {
 		t.Run(method.String(), func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			u := newTestUploader(t, method, []string{"https://example.test/workspace/folder"})
+			u := newTestUploader(t, method, []string{"https://example.test/workspace/folder", "https://other.test/workspace/folder"})
 			u.clientOptions.Transport = uploadTransportFunc(func(req *http.Request) (*http.Response, error) {
 				deadline, ok := req.Context().Deadline()
 				if !ok || time.Until(deadline) > ingestoptions.BlobUploadTimeout {
@@ -509,6 +649,15 @@ func TestUploadCancellation(t *testing.T) {
 			blob, err := u.Upload(ctx, source)
 			if blob != nil || !errors.Is(err, context.Canceled) {
 				t.Fatalf("cancellation was not propagated: blob=%v err=%v", blob, err)
+			}
+			containers, err := u.doSelectContainers(context.Background(), method)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, index := range []int{1, 0} {
+				if containers.Ranked()[0] != containers.Get(index) {
+					t.Fatal("caller cancellation lowered destination health")
+				}
 			}
 		})
 	}
@@ -523,11 +672,20 @@ func TestUploadReadFailure(t *testing.T) {
 				recordUpload(t, requests, w, r)
 			}))
 			defer server.Close()
-			u := newTestUploader(t, method, []string{server.URL + "/workspace/folder"})
+			u := newTestUploader(t, method, []string{server.URL + "/workspace/folder", "https://other.test/workspace/folder"})
 			source := ingestoptions.NewStreamSource(io.NopCloser(iotest.ErrReader(want)), ingestoptions.FormatCSV)
 			blob, err := u.Upload(context.Background(), source)
 			if blob != nil || !errors.Is(err, want) {
 				t.Fatalf("source failure was not preserved: blob=%v err=%v", blob, err)
+			}
+			containers, err := u.doSelectContainers(context.Background(), method)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, index := range []int{1, 0} {
+				if containers.Ranked()[0] != containers.Get(index) {
+					t.Fatal("local read failure lowered destination health")
+				}
 			}
 		})
 	}

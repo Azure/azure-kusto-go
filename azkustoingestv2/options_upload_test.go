@@ -64,10 +64,6 @@ func TestClientUploadsToOneLakeBeforeQueuedIngestion(t *testing.T) {
 			server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
 				defer mu.Unlock()
-				if r.Header.Get(ingestoptions.HeaderMSS2SActorAuthorization) != "Bearer actor-token" ||
-					r.Header.Get(ingestoptions.HeaderMSFabricS2SAccessContext) != "workspace-context" {
-					t.Error("S2S options were not propagated")
-				}
 				if strings.HasPrefix(r.URL.Path, "/v1/") {
 					if r.Header.Get("Authorization") != "Bearer kusto-token" {
 						t.Error("wrong Kusto credential")
@@ -135,17 +131,10 @@ func TestClientUploadsToOneLakeBeforeQueuedIngestion(t *testing.T) {
 				WithHTTPClient(server.Client()),
 				WithTokenProvider(func(context.Context) (string, error) { return "kusto-token", nil }),
 				WithUploadTokenCredential(oneLakeCredential{}),
-				WithS2STokenProvider(func(context.Context) (*ingestoptions.S2SToken, error) {
-					return &ingestoptions.S2SToken{Scheme: "Bearer", Token: "actor-token"}, nil
-				}),
-				WithS2SFabricAccessContext("workspace-context"),
 			}
-			var client IngestClient
+			var client sourceIngestClient
 			if tc.managed {
-				p := policy.NewDefaultManagedStreamingPolicy()
-				p.StreamingErrorCallback(source, "db", "table", policy.ManagedStreamingRequestFailureDetails{
-					ErrorCategory: policy.ErrorCategoryTableConfigurationPreventsStreaming,
-				})
+				p := forceQueuedStreamingPolicy{policy.NewDefaultManagedStreamingPolicy()}
 				managedClient, err := NewManagedStreamingClient(server.URL, server.URL, append(opts, withManagedStreamingPolicy(p))...)
 				if err != nil {
 					t.Fatal(err)
@@ -161,7 +150,7 @@ func TestClientUploadsToOneLakeBeforeQueuedIngestion(t *testing.T) {
 				client = queuedClient
 			}
 			t.Cleanup(func() { _ = client.Close() })
-			response, err := client.Ingest(context.Background(), "db", "table", source, tc.props)
+			response, err := client.ingestSource(context.Background(), "db", "table", source, tc.props)
 			if err != nil {
 				t.Fatal(err)
 			}

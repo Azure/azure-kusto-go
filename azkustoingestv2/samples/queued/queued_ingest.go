@@ -57,23 +57,13 @@ func main() {
 }
 
 func ingestBlobWithTracking(ctx context.Context, client *azkustoingestv2.QueuedIngestClient, database, table, blobURL string) {
-	// Create a blob source
-	blobSource, err := ingestoptions.NewBlobSource(blobURL, ingestoptions.FormatJSON)
-	if err != nil {
-		log.Fatalf("Failed to create blob source: %v", err)
-	}
-
-	// Enable tracking and flush immediately for faster results
-	props := &ingestoptions.IngestRequestProperties{
-		Format:              ingestoptions.FormatJSON,
-		IngestionMappingRef: "Logs_mapping", // Must exist on the target table
-		SkipBatching:        true,
-		EnableTracking:      true,
-	}
-
-	// Submit ingestion
-	resp, err := client.IngestBlobs(ctx, database, table,
-		[]*ingestoptions.BlobSource{blobSource}, props)
+	resp, err := client.FromFile(ctx, blobURL,
+		azkustoingestv2.Database(database),
+		azkustoingestv2.Table(table),
+		azkustoingestv2.IngestionMappingRef("Logs_mapping", azkustoingestv2.JSON),
+		azkustoingestv2.FlushImmediately(),
+		azkustoingestv2.EnableTracking(),
+	)
 	if err != nil {
 		log.Fatalf("IngestBlobs failed: %v", err)
 	}
@@ -135,8 +125,10 @@ func ingestMultipleBlobs(ctx context.Context, client *azkustoingestv2.QueuedInge
 	}
 
 	// Submit multiple blobs in one request
-	resp, err := client.IngestBlobs(ctx, database, table,
-		[]*ingestoptions.BlobSource{blob1, blob2}, props)
+	resp, err := client.IngestBlobs(ctx,
+		[]*ingestoptions.BlobSource{blob1, blob2},
+		azkustoingestv2.Database(database), azkustoingestv2.Table(table),
+		azkustoingestv2.RequestProperties(props))
 	if err != nil {
 		log.Fatalf("Multi-blob IngestBlobs failed: %v", err)
 	}

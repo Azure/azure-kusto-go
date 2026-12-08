@@ -15,12 +15,14 @@ import (
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/httpclient"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/policy"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/upload"
+	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/validation"
 )
 
 // ClientOption configures an ingest client.
 type ClientOption func(*clientConfig)
 
 type clientConfig struct {
+	defaults ingestionDefaults
 	// Common options
 	DMURL                     string
 	EngineURL                 string
@@ -33,22 +35,27 @@ type clientConfig struct {
 	UploadTokenCredential azcore.TokenCredential
 	SkipSecurityChecks    bool
 
-	// S2S / Fabric Private Link
-	S2STokenProvider         httpclient.S2STokenProvider
-	S2SFabricPLAccessContext string
-
 	// Uploader options
 	UploadMethod    ingestoptions.UploadMethod
 	MaxConcurrency  int
-	MaxDataSize     int64
-	RetryPolicy     ingestoptions.IngestRetryPolicy
-	IgnoreSizeLimit bool
+
+	QueuedSubmitRetryPolicy ingestoptions.IngestRetryPolicy
 
 	// Managed streaming options
 	ManagedStreamingPolicy policy.ManagedStreamingPolicy
 
 	// Config cache
 	ConfigRefreshInterval time.Duration
+}
+
+// WithDefaultDatabase sets the destination used unless Database overrides it.
+func WithDefaultDatabase(database string) ClientOption {
+	return func(c *clientConfig) { c.defaults.database = database }
+}
+
+// WithDefaultTable sets the destination used unless Table overrides it.
+func WithDefaultTable(table string) ClientOption {
+	return func(c *clientConfig) { c.defaults.table = table }
 }
 
 // WithDMURL sets the Data Management endpoint URL.
@@ -82,19 +89,12 @@ func WithMaxConcurrency(n int) ClientOption {
 	return func(c *clientConfig) { c.MaxConcurrency = n }
 }
 
-// WithMaxDataSize sets the maximum data size for uploads.
-func WithMaxDataSize(n int64) ClientOption {
-	return func(c *clientConfig) { c.MaxDataSize = n }
-}
-
-// WithRetryPolicy sets the retry policy for ingestion operations.
-func WithRetryPolicy(p ingestoptions.IngestRetryPolicy) ClientOption {
-	return func(c *clientConfig) { c.RetryPolicy = p }
-}
-
-// WithIgnoreSizeLimit sets whether to ignore the size limit for uploads.
-func WithIgnoreSizeLimit(ignore bool) ClientOption {
-	return func(c *clientConfig) { c.IgnoreSizeLimit = ignore }
+// WithQueuedSubmitRetryPolicy configures retries of safe queued DM submissions,
+// including the queued path of managed streaming. Uploads are not repeated.
+// The default is two retries, ten seconds apart plus jitter. Policy retry indices
+// start at zero. Use ingestoptions.NewSimpleRetryPolicy(0, 0) to disable retries.
+func WithQueuedSubmitRetryPolicy(p ingestoptions.IngestRetryPolicy) ClientOption {
+	return func(c *clientConfig) { c.QueuedSubmitRetryPolicy = p }
 }
 
 // WithConfigRefreshInterval sets the configuration cache refresh interval.
@@ -124,22 +124,11 @@ func WithClientDetails(details *ingestoptions.ClientDetails) ClientOption {
 	return func(c *clientConfig) { c.ClientDetails = details }
 }
 
-// WithS2STokenProvider sets the S2S token provider for Fabric Private Link.
-func WithS2STokenProvider(p httpclient.S2STokenProvider) ClientOption {
-	return func(c *clientConfig) { c.S2STokenProvider = p }
-}
-
-// WithS2SFabricAccessContext sets the Fabric Private Link access context.
-func WithS2SFabricAccessContext(ctx string) ClientOption {
-	return func(c *clientConfig) { c.S2SFabricPLAccessContext = ctx }
-}
-
 func defaultClientConfig() *clientConfig {
 	return &clientConfig{
 		UploadMethod:          ingestoptions.UploadMethodDefault,
 		MaxConcurrency:        ingestoptions.UploadContainerMaxConcurrency,
-		MaxDataSize:           ingestoptions.UploadContainerMaxDataSizeBytes,
-		RetryPolicy:           ingestoptions.DefaultSimpleRetryPolicy(),
+		QueuedSubmitRetryPolicy: defaultQueuedSubmitRetryPolicy(),
 		ConfigRefreshInterval: ingestoptions.DefaultConfigurationRefreshInterval,
 	}
 }
@@ -162,12 +151,6 @@ func buildBaseClient(cfg *clientConfig) (*httpclient.BaseClient, error) {
 	if cfg.HTTPClient != nil {
 		opts = append(opts, httpclient.WithHTTPClient(cfg.HTTPClient))
 	}
-	if cfg.S2STokenProvider != nil {
-		opts = append(opts, httpclient.WithS2STokenProvider(cfg.S2STokenProvider))
-	}
-	if cfg.S2SFabricPLAccessContext != "" {
-		opts = append(opts, httpclient.WithS2SFabricAccessContext(cfg.S2SFabricPLAccessContext))
-	}
 	return httpclient.NewBaseClient(cfg.TokenProvider, cfg.ClientDetails, opts...), nil
 }
 
@@ -179,6 +162,9 @@ func NewQueuedClient(dmURL string, opts ...ClientOption) (*QueuedIngestClient, e
 	cfg.DMURL = dmURL
 	for _, opt := range opts {
 		opt(cfg)
+	}
+	if validation.IsNil(cfg.QueuedSubmitRetryPolicy) {
+		return nil, ingestoptions.NewIngestClientError("queued submit retry policy cannot be nil", nil, true)
 	}
 
 	baseClient, err := buildBaseClient(cfg)
@@ -195,13 +181,9 @@ func NewQueuedClient(dmURL string, opts ...ClientOption) (*QueuedIngestClient, e
 	uploader, err := upload.NewManagedUploader(
 		upload.WithUploaderConfigCache(configCache),
 		upload.WithUploaderMaxConcurrency(cfg.MaxConcurrency),
-		upload.WithUploaderMaxDataSize(cfg.MaxDataSize),
 		upload.WithUploaderUploadMethod(cfg.UploadMethod),
-		upload.WithUploaderRetryPolicy(cfg.RetryPolicy),
-		upload.WithUploaderIgnoreSizeLimit(cfg.IgnoreSizeLimit),
 		upload.WithUploaderTokenCredential(cfg.UploadTokenCredential),
 		upload.WithUploaderHTTPClient(cfg.HTTPClient),
-		upload.WithUploaderFabricPrivateLink(cfg.S2STokenProvider, cfg.S2SFabricPLAccessContext),
 	)
 	if err != nil {
 		configCache.Close()
@@ -209,6 +191,8 @@ func NewQueuedClient(dmURL string, opts ...ClientOption) (*QueuedIngestClient, e
 	}
 
 	client := newQueuedIngestClient(apiClient, configCache, uploader, true)
+	client.submitRetryPolicy = cfg.QueuedSubmitRetryPolicy
+	client.defaults = cfg.defaults
 	client.ownsConfigCache = true
 	return client, nil
 }
@@ -228,7 +212,9 @@ func NewStreamingClient(engineURL string, opts ...ClientOption) (*StreamingInges
 		return nil, err
 	}
 	apiClient := NewAPIClient(cfg.DMURL, cfg.EngineURL, baseClient)
-	return NewStreamingIngestClient(apiClient), nil
+	client := NewStreamingIngestClient(apiClient)
+	client.defaults = cfg.defaults
+	return client, nil
 }
 
 // NewManagedStreamingClient creates a new ManagedStreamingIngestClient with the given options.
@@ -240,6 +226,9 @@ func NewManagedStreamingClient(dmURL, engineURL string, opts ...ClientOption) (*
 	cfg.EngineURL = engineURL
 	for _, opt := range opts {
 		opt(cfg)
+	}
+	if validation.IsNil(cfg.QueuedSubmitRetryPolicy) {
+		return nil, ingestoptions.NewIngestClientError("queued submit retry policy cannot be nil", nil, true)
 	}
 
 	baseClient, err := buildBaseClient(cfg)
@@ -256,13 +245,9 @@ func NewManagedStreamingClient(dmURL, engineURL string, opts ...ClientOption) (*
 	uploader, err := upload.NewManagedUploader(
 		upload.WithUploaderConfigCache(configCache),
 		upload.WithUploaderMaxConcurrency(cfg.MaxConcurrency),
-		upload.WithUploaderMaxDataSize(cfg.MaxDataSize),
 		upload.WithUploaderUploadMethod(cfg.UploadMethod),
-		upload.WithUploaderRetryPolicy(cfg.RetryPolicy),
-		upload.WithUploaderIgnoreSizeLimit(cfg.IgnoreSizeLimit),
 		upload.WithUploaderTokenCredential(cfg.UploadTokenCredential),
 		upload.WithUploaderHTTPClient(cfg.HTTPClient),
-		upload.WithUploaderFabricPrivateLink(cfg.S2STokenProvider, cfg.S2SFabricPLAccessContext),
 	)
 	if err != nil {
 		configCache.Close()
@@ -270,8 +255,13 @@ func NewManagedStreamingClient(dmURL, engineURL string, opts ...ClientOption) (*
 	}
 
 	queuedClient := newQueuedIngestClient(apiClient, configCache, uploader, true)
+	queuedClient.submitRetryPolicy = cfg.QueuedSubmitRetryPolicy
+	queuedClient.defaults = cfg.defaults
 	queuedClient.ownsConfigCache = true
 	streamingClient := NewStreamingIngestClient(apiClient)
+	streamingClient.defaults = cfg.defaults
 
-	return newManagedStreamingIngestClient(streamingClient, queuedClient, cfg.ManagedStreamingPolicy), nil
+	client := newManagedStreamingIngestClient(streamingClient, queuedClient, cfg.ManagedStreamingPolicy)
+	client.defaults = cfg.defaults
+	return client, nil
 }

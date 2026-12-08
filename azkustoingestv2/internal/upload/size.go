@@ -4,7 +4,6 @@
 package upload
 
 import (
-	"fmt"
 	"io"
 	"os"
 
@@ -37,41 +36,34 @@ func remainingUploadSize(stream io.Reader) (int64, error) {
 	return -1, nil
 }
 
-type uploadSizeReader struct {
-	reader io.Reader
-	name   string
-	max    int64
-	ignore bool
-	read   int64
-	err    error
+type uploadSourceValidator interface {
+	ValidateUploadSource() error
 }
 
-func (r *uploadSizeReader) Read(p []byte) (int, error) {
+type uploadSourceReader struct {
+	reader io.Reader
+	name   string
+	read   int64
+	err    error
+	validate func() error
+}
+
+func (r *uploadSourceReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
 	if r.err != nil {
 		return 0, r.err
 	}
-	if !r.ignore {
-		remaining := r.max - r.read
-		if remaining < 0 {
-			remaining = 0
-		}
-		if int64(len(p)) > remaining {
-			// Probe one byte past the limit to distinguish overflow from EOF at the boundary.
-			p = p[:remaining+1]
-		}
-	}
 	n, err := r.reader.Read(p)
 	r.read += int64(n)
-	switch {
-	case !r.ignore && r.read > r.max:
-		r.err = ingestoptions.NewUploadFailedError(
-			ingestoptions.UploadErrorSourceSizeLimitExceed, r.name,
-			fmt.Errorf("source exceeds max size %d", r.max),
-		)
+	if r.validate != nil {
+		if validationErr := r.validate(); validationErr != nil {
+			r.err = validationErr
 		return 0, r.err
+		}
+	}
+	switch {
 	case err != nil && err != io.EOF:
 		r.err = ingestoptions.NewUploadFailedError(ingestoptions.UploadErrorSourceNotReadable, r.name, err)
 	case err == io.EOF && r.read == 0:

@@ -56,7 +56,7 @@ func TestStreamingIngest_BlobSource_SendsJSON(t *testing.T) {
 		ingestoptions.WithBlobCompression(ingestoptions.CompressionGZip),
 	)
 
-	resp, err := client.Ingest(context.Background(), "testdb", "testtable", blob,
+	resp, err := ingestTestSource(client, context.Background(), "testdb", "testtable", blob,
 		&ingestoptions.IngestRequestProperties{
 			Format:              ingestoptions.FormatCSV,
 			IngestionMappingRef: "csvMapping",
@@ -133,7 +133,7 @@ func TestStreamingIngest_StreamSource_SendsOctetStream(t *testing.T) {
 		ingestoptions.FormatCSV,
 	)
 
-	_, err := client.Ingest(context.Background(), "db", "tbl", source,
+	_, err := ingestTestSource(client, context.Background(), "db", "tbl", source,
 		&ingestoptions.IngestRequestProperties{Format: ingestoptions.FormatCSV})
 	if err != nil {
 		t.Fatalf("Ingest failed: %v", err)
@@ -265,7 +265,7 @@ func TestStreamingIngest_Compression(t *testing.T) {
 						t.Error(err)
 					}
 				})
-				response, err := client.Ingest(context.Background(), "db", "table", source,
+				response, err := ingestTestSource(client, context.Background(), "db", "table", source,
 					&ingestoptions.IngestRequestProperties{Format: tc.requestFormat})
 				if err != nil {
 					t.Fatal(err)
@@ -332,7 +332,7 @@ func TestStreamingIngest_CompressedSizeLimitFromService(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	_, err = client.Ingest(context.Background(), "db", "table", source,
+	_, err = ingestTestSource(client, context.Background(), "db", "table", source,
 		&ingestoptions.IngestRequestProperties{Format: ingestoptions.FormatCSV})
 	var serviceErr *ingestoptions.IngestError
 	if !errors.As(err, &serviceErr) || serviceErr.HTTPStatusCode != http.StatusRequestEntityTooLarge {
@@ -367,7 +367,7 @@ func TestStreamingIngest_LargePayloadStreams(t *testing.T) {
 		ingestoptions.FormatParquet,
 	)
 
-	result, err := client.Ingest(context.Background(), "db", "tbl", source,
+	result, err := ingestTestSource(client, context.Background(), "db", "tbl", source,
 		&ingestoptions.IngestRequestProperties{Format: ingestoptions.FormatParquet})
 	if err != nil || result == nil || result.Kind != ingestoptions.IngestKindStreaming {
 		t.Fatalf("direct streaming applied a local size limit: result=%v err=%v", result, err)
@@ -381,7 +381,8 @@ func TestStreamingIngest_LargePayloadStreams(t *testing.T) {
 func TestStreamingIngest_EmptyDatabase(t *testing.T) {
 	t.Parallel()
 	client := azkustoingestv2.NewStreamingIngestClient(nil)
-	_, err := client.Ingest(context.Background(), "", "table", nil, nil)
+	_, err := client.FromReader(context.Background(), strings.NewReader("data"),
+		azkustoingestv2.Table("table"))
 	if err == nil {
 		t.Fatal("expected error for empty database")
 	}
@@ -394,7 +395,8 @@ func TestStreamingIngest_EmptyDatabase(t *testing.T) {
 func TestStreamingIngest_EmptyTable(t *testing.T) {
 	t.Parallel()
 	client := azkustoingestv2.NewStreamingIngestClient(nil)
-	_, err := client.Ingest(context.Background(), "db", "", nil, nil)
+	_, err := client.FromReader(context.Background(), strings.NewReader("data"),
+		azkustoingestv2.Database("db"))
 	if err == nil {
 		t.Fatal("expected error for empty table")
 	}
@@ -433,7 +435,7 @@ func TestStreamingIngest_ServerError_Propagated(t *testing.T) {
 		ingestoptions.FormatCSV,
 	)
 
-	_, err := client.Ingest(context.Background(), "db", "tbl", source,
+	_, err := ingestTestSource(client, context.Background(), "db", "tbl", source,
 		&ingestoptions.IngestRequestProperties{Format: ingestoptions.FormatCSV})
 	if err == nil {
 		t.Fatal("expected error for 500 response")
@@ -489,7 +491,7 @@ func TestStreamingIngest_FileSource_SendsOctetStream(t *testing.T) {
 		}
 	})
 
-	_, err := client.Ingest(context.Background(), "db", "tbl", source,
+	_, err := ingestTestSource(client, context.Background(), "db", "tbl", source,
 		&ingestoptions.IngestRequestProperties{Format: ingestoptions.FormatCSV})
 	if err != nil {
 		t.Fatalf("Ingest failed: %v", err)

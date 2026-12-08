@@ -73,7 +73,7 @@ func TestManagedStreaming_SmallData_UsesStreaming(t *testing.T) {
 		ingestoptions.FormatCSV,
 	)
 
-	resp, err := managed.Ingest(context.Background(), "db", "tbl", source,
+	resp, err := ingestTestSource(managed, context.Background(), "db", "tbl", source,
 		&ingestoptions.IngestRequestProperties{Format: ingestoptions.FormatCSV})
 	if err != nil {
 		t.Fatalf("Ingest failed: %v", err)
@@ -127,7 +127,7 @@ func TestManagedStreaming_TransientError_RetriesThenSucceeds(t *testing.T) {
 		ingestoptions.FormatCSV,
 	)
 
-	resp, err := managed.Ingest(context.Background(), "db", "tbl", source,
+	resp, err := ingestTestSource(managed, context.Background(), "db", "tbl", source,
 		&ingestoptions.IngestRequestProperties{Format: ingestoptions.FormatCSV})
 	if err != nil {
 		t.Fatalf("Ingest failed: %v", err)
@@ -168,7 +168,7 @@ func TestManagedStreaming_PermanentError_ReturnsWithoutFallback(t *testing.T) {
 
 	blob := mustBlobSource(t, "https://storage/data.csv", ingestoptions.FormatCSV)
 
-	resp, err := managed.Ingest(context.Background(), "db", "tbl", blob,
+	resp, err := ingestTestSource(managed, context.Background(), "db", "tbl", blob,
 		&ingestoptions.IngestRequestProperties{Format: ingestoptions.FormatCSV})
 	var requestErr *ingestoptions.IngestRequestError
 	if resp != nil || !errors.As(err, &requestErr) || !requestErr.IsPermanent ||
@@ -208,7 +208,7 @@ func TestManagedStreaming_StreamingDisabled_NoFallback(t *testing.T) {
 		ingestoptions.FormatCSV,
 	)
 
-	_, err := managed.Ingest(context.Background(), "db", "tbl", source,
+	_, err := ingestTestSource(managed, context.Background(), "db", "tbl", source,
 		&ingestoptions.IngestRequestProperties{Format: ingestoptions.FormatCSV})
 	if err == nil {
 		t.Fatal("expected the permanent streaming-disabled error")
@@ -257,13 +257,13 @@ func TestManagedStreaming_PermanentError_DoesNotBypassNextStreamingRequest(t *te
 	defer managed.Close()
 
 	blob1 := mustBlobSource(t, "https://storage/data1.csv", ingestoptions.FormatCSV)
-	if resp, err := managed.Ingest(context.Background(), "db", "tbl", blob1,
+	if resp, err := ingestTestSource(managed, context.Background(), "db", "tbl", blob1,
 		&ingestoptions.IngestRequestProperties{Format: ingestoptions.FormatCSV}); resp != nil || err == nil {
 		t.Fatalf("expected a permanent streaming error, got response=%v err=%v", resp, err)
 	}
 
 	blob2 := mustBlobSource(t, "https://storage/data2.csv", ingestoptions.FormatCSV)
-	resp, err := managed.Ingest(context.Background(), "db", "tbl", blob2,
+	resp, err := ingestTestSource(managed, context.Background(), "db", "tbl", blob2,
 		&ingestoptions.IngestRequestProperties{Format: ingestoptions.FormatCSV})
 	if err != nil {
 		t.Fatalf("Second ingest failed: %v", err)
@@ -296,7 +296,8 @@ func TestManagedStreaming_EmptyFields_Rejected(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer managed.Close()
-			_, err = managed.Ingest(context.Background(), tt.database, tt.table, nil, nil)
+			_, err = managed.FromReader(context.Background(), strings.NewReader("data"),
+				azkustoingestv2.Database(tt.database), azkustoingestv2.Table(tt.table))
 			if err == nil {
 				t.Fatal("expected error")
 			}
@@ -392,7 +393,7 @@ func TestManagedStreaming_AllRetriesExhausted_FallsBackToQueued(t *testing.T) {
 
 	blob := mustBlobSource(t, "https://storage/data.csv", ingestoptions.FormatCSV)
 
-	resp, err := managed.Ingest(context.Background(), "db", "tbl", blob,
+	resp, err := ingestTestSource(managed, context.Background(), "db", "tbl", blob,
 		&ingestoptions.IngestRequestProperties{Format: ingestoptions.FormatCSV})
 	if err != nil {
 		t.Fatalf("Ingest failed: %v", err)

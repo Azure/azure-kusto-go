@@ -23,14 +23,13 @@ type IngestRequestProperties struct {
 	IgnoreFirstRecord bool
 	// IgnoreLastRecordIfInvalid indicates whether the last record should be ignored if invalid.
 	IgnoreLastRecordIfInvalid bool
-	// Tags are custom tags associated with this ingestion operation.
+	// Tags are extent tags, including explicit "ingest-by:" tags for deduplication.
 	Tags []string
 	// DropByTags are tags used for extent drop-by operations.
 	DropByTags []string
-	// IngestByTags are tags used for ingest-by deduplication.
-	IngestByTags []string
-	// IngestIfNotExists lists ingest-by tags checked to prevent duplicate ingestion.
-	IngestIfNotExists []string
+	// IfNotExists lists ingest-by tags checked to prevent duplicate ingestion.
+	// It is sent to DM as ingestIfNotExists.
+	IfNotExists []string
 	// ValidationPolicy specifies the validation policy for the ingestion.
 	ValidationPolicy *ValidationPolicy
 	// CreationTime sets the creation time for the ingested data extents.
@@ -39,36 +38,23 @@ type IngestRequestProperties struct {
 	ZipPattern string
 	// ExtendSchema allows automatic schema extension on ingestion.
 	ExtendSchema bool
-	// RecreateSchema recreates the table schema on ingestion.
-	RecreateSchema bool
 	// SkipBatching requests ingestion without waiting for normal batching.
 	SkipBatching bool
-	// DeleteAfterDownload deletes the blob after download.
-	DeleteAfterDownload bool
 	// IgnoreSizeLimit ignores the size limit during ingestion.
-	// This flag is forwarded to DM.
-	// It does not bypass SDK upload limits; use the client option WithIgnoreSizeLimit for those.
+	// This flag is forwarded to DM; the SDK imposes no upload-size cap.
 	IgnoreSizeLimit bool
 }
 
 // Validate is retained for API compatibility. Mapping options may coexist, as in
-// legacy Go; direct streaming enforces its own supported options.
+// azkustoingest; direct streaming enforces its own supported options.
 func (p *IngestRequestProperties) Validate() error {
 	return nil
 }
 
-// SynthesizeTags combines Tags, DropByTags, and IngestByTags into a single tags list
-// with the appropriate prefixes.
+// SynthesizeTags preserves Tags and appends DropByTags with the appropriate prefix.
 func (p *IngestRequestProperties) SynthesizeTags() []string {
 	var result []string
 	result = append(result, p.Tags...)
-	for _, t := range p.IngestByTags {
-		if !strings.HasPrefix(t, "ingest-by:") {
-			result = append(result, "ingest-by:"+t)
-		} else {
-			result = append(result, t)
-		}
-	}
 	for _, t := range p.DropByTags {
 		if !strings.HasPrefix(t, "drop-by:") {
 			result = append(result, "drop-by:"+t)
@@ -101,12 +87,35 @@ func SerializeColumnMappings(mappings []ColumnMapping) (string, error) {
 	return string(data), nil
 }
 
+// ValidationOption specifies how ingestion input data is validated.
+type ValidationOption int8
+
+const (
+	// VOUnknown indicates that a validation option was not set.
+	VOUnknown ValidationOption = 0
+	// SameNumberOfFields requires all ingested records to have the same number of fields.
+	SameNumberOfFields ValidationOption = 1
+	// IgnoreNonDoubleQuotedFields ignores fields that are not double-quoted.
+	IgnoreNonDoubleQuotedFields ValidationOption = 2
+)
+
+// ValidationImplication specifies what happens when input validation fails.
+type ValidationImplication int8
+
+const (
+	// FailIngestion causes the entire ingestion to fail on a validation violation.
+	FailIngestion ValidationImplication = 0
+	// IgnoreFailures ignores validation policy failures.
+	IgnoreFailures ValidationImplication = 1
+)
+
 // ValidationPolicy defines the validation policy for ingestion.
+// Its enum values and JSON representation match azkustoingest.ValPolicy.
 type ValidationPolicy struct {
 	// ValidationOptions specifies the validation options.
-	ValidationOptions string
+	ValidationOptions ValidationOption `json:"ValidationOptions"`
 	// ValidationImplications specifies what happens on validation failure.
-	ValidationImplications string
+	ValidationImplications ValidationImplication `json:"ValidationImplications"`
 }
 
 // IngestRequestPropertiesBuilder provides a fluent builder for IngestRequestProperties.
@@ -155,7 +164,7 @@ func (b *IngestRequestPropertiesBuilder) WithIgnoreLastRecordIfInvalid(ignore bo
 	return b
 }
 
-// WithTags sets the ingestion tags.
+// WithTags sets extent tags, including explicit "ingest-by:" tags for deduplication.
 func (b *IngestRequestPropertiesBuilder) WithTags(tags []string) *IngestRequestPropertiesBuilder {
 	b.props.Tags = tags
 	return b
@@ -167,15 +176,9 @@ func (b *IngestRequestPropertiesBuilder) WithDropByTags(tags []string) *IngestRe
 	return b
 }
 
-// WithIngestByTags sets the ingest-by tags.
-func (b *IngestRequestPropertiesBuilder) WithIngestByTags(tags []string) *IngestRequestPropertiesBuilder {
-	b.props.IngestByTags = tags
-	return b
-}
-
-// WithIngestIfNotExists sets the ingest-if-not-exists tags.
-func (b *IngestRequestPropertiesBuilder) WithIngestIfNotExists(tags []string) *IngestRequestPropertiesBuilder {
-	b.props.IngestIfNotExists = tags
+// WithIfNotExists sets the ingest-by tags checked to prevent duplicate ingestion.
+func (b *IngestRequestPropertiesBuilder) WithIfNotExists(tags []string) *IngestRequestPropertiesBuilder {
+	b.props.IfNotExists = tags
 	return b
 }
 
@@ -194,12 +197,6 @@ func (b *IngestRequestPropertiesBuilder) WithZipPattern(pattern string) *IngestR
 // WithExtendSchema enables automatic schema extension.
 func (b *IngestRequestPropertiesBuilder) WithExtendSchema(extend bool) *IngestRequestPropertiesBuilder {
 	b.props.ExtendSchema = extend
-	return b
-}
-
-// WithRecreateSchema enables schema recreation.
-func (b *IngestRequestPropertiesBuilder) WithRecreateSchema(recreate bool) *IngestRequestPropertiesBuilder {
-	b.props.RecreateSchema = recreate
 	return b
 }
 

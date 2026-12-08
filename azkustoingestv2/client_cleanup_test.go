@@ -57,11 +57,11 @@ func TestStreamingSourceOwnership(t *testing.T) {
 				}
 				t.Cleanup(func() { _ = client.Close() })
 				var source ingestoptions.LocalSource
-				var input *mockE2EStream
+				var input *trackedTestStream
 				if kind == "file" {
-					source = newMockE2ESource(t, true, payload, false)
+					source = newTestLocalSource(t, true, payload, false)
 				} else {
-					input = &mockE2EStream{Reader: bytes.NewReader(payload)}
+					input = &trackedTestStream{Reader: bytes.NewReader(payload)}
 					source = ingestoptions.NewStreamSource(input, ingestoptions.FormatCSV,
 						ingestoptions.WithLeaveOpen(kind == "leave-open-stream"))
 					t.Cleanup(func() { _ = input.Close() })
@@ -75,7 +75,7 @@ func TestStreamingSourceOwnership(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					result, err := client.Ingest(context.Background(), "db", "table", source, nil)
+					result, err := client.ingestSource(context.Background(), "db", "table", source, nil)
 					if fail {
 						if err == nil || result != nil {
 							t.Fatalf("expected streaming failure, got result=%v err=%v", result, err)
@@ -131,7 +131,7 @@ func TestManagedStreamingSourceOwnership(t *testing.T) {
 	} {
 		for _, leaveOpen := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/leave-open=%t", tc.name, leaveOpen), func(t *testing.T) {
-				cluster := newMockE2ECluster(t, ingestoptions.UploadMethodStorage)
+				cluster := newMockIngestServices(t, ingestoptions.UploadMethodStorage)
 				cluster.rejectUploads = tc.fail
 				cluster.streamingStatus, cluster.streamingFailures = tc.status, tc.failures
 				payload := []byte("name,age\nAlice,30\n")
@@ -142,10 +142,13 @@ func TestManagedStreamingSourceOwnership(t *testing.T) {
 				if tc.readFailure {
 					reader = iotest.ErrReader(errors.New("source read failed"))
 				}
-				input := &mockE2EStream{Reader: reader}
+				input := &trackedTestStream{Reader: reader}
 				t.Cleanup(func() { _ = input.Close() })
-				source := ingestoptions.NewStreamSource(input, ingestoptions.FormatCSV,
-					ingestoptions.WithLeaveOpen(leaveOpen))
+				opts := []ingestoptions.StreamSourceOption{ingestoptions.WithLeaveOpen(leaveOpen)}
+				if tc.large {
+					opts = append(opts, ingestoptions.DontCompress())
+				}
+				source := ingestoptions.NewStreamSource(input, ingestoptions.FormatCSV, opts...)
 				httpClient := &http.Client{Transport: endpointCorrectionTransport(func(r *http.Request) (*http.Response, error) {
 					if r.Method != http.MethodGet && input.closes.Load() != 0 {
 						t.Errorf("reader closed before %s %s completed", r.Method, r.URL.Path)
@@ -156,12 +159,9 @@ func TestManagedStreamingSourceOwnership(t *testing.T) {
 				client.policy = policy.NewDefaultManagedStreamingPolicy(
 					policy.WithPolicyRetryPolicy(ingestoptions.NewSimpleRetryPolicy(0, 2)))
 				if tc.queued {
-					client.policy.StreamingErrorCallback(source, "db", "table",
-						policy.ManagedStreamingRequestFailureDetails{
-							ErrorCategory: policy.ErrorCategoryTableConfigurationPreventsStreaming,
-						})
+					client.policy = forceQueuedStreamingPolicy{client.policy}
 				}
-				result, err := client.Ingest(context.Background(), "db", "table", source,
+				result, err := client.ingestSource(context.Background(), "db", "table", source,
 					&ingestoptions.IngestRequestProperties{
 						IngestionMappingRef: "CSVMapping",
 						IngestionMapping:    []ingestoptions.ColumnMapping{{Name: "name"}},
@@ -219,14 +219,14 @@ func TestQueuedSourceOwnership(t *testing.T) {
 		} {
 			for _, leaveOpen := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/%s/leave-open=%t", method, scenario, leaveOpen), func(t *testing.T) {
-					cluster := newMockE2ECluster(t, method)
+					cluster := newMockIngestServices(t, method)
 					cluster.rejectUploads = scenario == "upload-failure"
 					var reader io.Reader = strings.NewReader("name,age\nAlice,30\n")
 					readErr := errors.New("source read failed")
 					if scenario == "read-failure" {
 						reader = iotest.ErrReader(readErr)
 					}
-					input := &mockE2EStream{Reader: reader}
+					input := &trackedTestStream{Reader: reader}
 					if scenario == "close-failure" {
 						input.closeErr = errors.New("source close failed")
 					}
@@ -251,7 +251,7 @@ func TestQueuedSourceOwnership(t *testing.T) {
 						props.IngestionMappingRef = "mapping"
 						props.IngestionMapping = []ingestoptions.ColumnMapping{{Name: "name"}}
 					}
-					result, err := client.Ingest(ctx, "db", "table", source, props)
+					result, err := client.ingestSource(ctx, "db", "table", source, props)
 					wantFailure := scenario != "compressed-success" && scenario != "uncompressed-success" &&
 						scenario != "both-mappings-success" && scenario != "close-failure"
 					if wantFailure {
@@ -299,7 +299,7 @@ func TestQueuedSourceOwnership(t *testing.T) {
 	}
 }
 
-func newOwnershipHTTPClient(cluster *mockE2ECluster, scenario string, cancel context.CancelFunc, assertOpen func(*http.Request)) *http.Client {
+func newOwnershipHTTPClient(cluster *mockIngestServices, scenario string, cancel context.CancelFunc, assertOpen func(*http.Request)) *http.Client {
 	return &http.Client{Transport: endpointCorrectionTransport(func(r *http.Request) (*http.Response, error) {
 		assertOpen(r)
 		injectFailure := (scenario == "configuration-failure" && strings.HasSuffix(r.URL.Path, "/configuration")) ||
@@ -331,7 +331,7 @@ func TestQueuedFileSourceOwnership(t *testing.T) {
 			"upload-failure", "submission-failure", "both-mappings-success", "upload-cancellation",
 		} {
 			t.Run(fmt.Sprintf("%s/%s", method, scenario), func(t *testing.T) {
-				cluster := newMockE2ECluster(t, method)
+				cluster := newMockIngestServices(t, method)
 				cluster.rejectUploads = scenario == "upload-failure"
 				path := filepath.Join(t.TempDir(), "data.csv")
 				if err := os.WriteFile(path, []byte("name,age\nAlice,30\n"), 0600); err != nil {
@@ -361,7 +361,7 @@ func TestQueuedFileSourceOwnership(t *testing.T) {
 					props.IngestionMappingRef = "mapping"
 					props.IngestionMapping = []ingestoptions.ColumnMapping{{Name: "name"}}
 				}
-				result, err := client.Ingest(ctx, "db", "table", source, props)
+				result, err := client.ingestSource(ctx, "db", "table", source, props)
 				if scenario == "compressed-success" || scenario == "uncompressed-success" || scenario == "both-mappings-success" {
 					if err != nil || result == nil {
 						t.Fatalf("expected queued success, got result=%v err=%v", result, err)
@@ -432,7 +432,7 @@ func TestFactoryClientCloseReleasesOwnedResources(t *testing.T) {
 			name = "managed"
 		}
 		t.Run(name, func(t *testing.T) {
-			var client IngestClient
+			var client sourceIngestClient
 			var queued *QueuedIngestClient
 			if managed {
 				c, err := NewManagedStreamingClient("https://ingest-cluster.kusto.windows.net", "https://cluster.kusto.windows.net")

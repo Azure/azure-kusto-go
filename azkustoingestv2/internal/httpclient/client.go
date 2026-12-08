@@ -20,8 +20,14 @@ import (
 // TokenProvider returns a bearer token for authentication.
 type TokenProvider func(ctx context.Context) (string, error)
 
-// S2STokenProvider returns an S2S token for Fabric Private Link authentication.
-type S2STokenProvider func(ctx context.Context) (*ingestoptions.S2SToken, error)
+// TransportError identifies failures from sending a request, rather than local
+// validation or authentication. The request may already have reached the service.
+type TransportError struct {
+	Cause error
+}
+
+func (e *TransportError) Error() string { return e.Cause.Error() }
+func (e *TransportError) Unwrap() error { return e.Cause }
 
 // BaseClient is a shared HTTP client for Kusto REST API calls.
 // It handles authentication, tracing headers, timeouts, and JSON serialization.
@@ -32,9 +38,6 @@ type BaseClient struct {
 
 	trustedEndpoints   *endpoints.KustoTrustedEndpoints
 	skipSecurityChecks bool
-
-	s2sTokenProvider         S2STokenProvider
-	s2sFabricPLAccessContext string
 }
 
 // Option configures a BaseClient.
@@ -48,16 +51,6 @@ func WithSkipSecurityChecks(skip bool) Option {
 // WithHTTPClient sets a custom http.Client.
 func WithHTTPClient(c *http.Client) Option {
 	return func(b *BaseClient) { b.httpClient = c }
-}
-
-// WithS2STokenProvider sets the S2S token provider for Fabric Private Link.
-func WithS2STokenProvider(p S2STokenProvider) Option {
-	return func(b *BaseClient) { b.s2sTokenProvider = p }
-}
-
-// WithS2SFabricAccessContext sets the Fabric Private Link access context.
-func WithS2SFabricAccessContext(ctx string) Option {
-	return func(b *BaseClient) { b.s2sFabricPLAccessContext = ctx }
 }
 
 // NewBaseClient creates a new BaseClient.
@@ -112,7 +105,11 @@ func (c *BaseClient) DoWithHeaders(ctx context.Context, method, url string, body
 		return nil, err
 	}
 
-	return c.httpClient.Do(req)
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return resp, &TransportError{Cause: err}
+	}
+	return resp, nil
 }
 
 // DoJSON executes a request with a JSON body and parses a successful JSON response into result.
@@ -130,7 +127,7 @@ func (c *BaseClient) DoJSON(ctx context.Context, method, url string, requestBody
 
 	resp, err := c.Do(ctx, method, url, body, "application/json")
 	if err != nil {
-		return nil, err
+		return resp, err
 	}
 
 	if result != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
@@ -168,16 +165,9 @@ func (c *BaseClient) setHeaders(req *http.Request, contentType string) {
 		req.Header.Set(ingestoptions.HeaderMSUser, c.clientDetails.EffectiveUserNameForTracing())
 		req.Header.Set(ingestoptions.HeaderMSClientVersion, c.clientDetails.ClientHeader())
 	}
-
-	// S2S headers for Fabric Private Link
-	// TODO: Fabric Private Link header handling may change after OTEL integration.
-	if c.s2sFabricPLAccessContext != "" {
-		req.Header.Set(ingestoptions.HeaderMSFabricS2SAccessContext, c.s2sFabricPLAccessContext)
-	}
 }
 
-// setAuth sets the Authorization header and optional S2S token headers.
-// TODO: Authentication handling may change after OTEL integration.
+// setAuth sets the Authorization header.
 func (c *BaseClient) setAuth(ctx context.Context, req *http.Request) error {
 	if c.tokenProvider != nil {
 		token, err := c.tokenProvider(ctx)
@@ -186,16 +176,6 @@ func (c *BaseClient) setAuth(ctx context.Context, req *http.Request) error {
 		}
 		if token != "" {
 			req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", token))
-		}
-	}
-
-	if c.s2sTokenProvider != nil {
-		s2sToken, err := c.s2sTokenProvider(ctx)
-		if err != nil {
-			return fmt.Errorf("failed to get S2S token: %w", err)
-		}
-		if s2sToken != nil {
-			req.Header.Set(ingestoptions.HeaderMSS2SActorAuthorization, s2sToken.ToHeaderValue())
 		}
 	}
 

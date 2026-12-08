@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -21,21 +22,17 @@ import (
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
 )
 
-func TestUploadSizeValidation(t *testing.T) {
+func TestUploadSourceValidation(t *testing.T) {
 	for _, method := range []ingestoptions.UploadMethod{ingestoptions.UploadMethodStorage, ingestoptions.UploadMethodLake} {
 		for _, format := range []ingestoptions.DataFormat{ingestoptions.FormatCSV, ingestoptions.FormatParquet} {
 			for _, file := range []bool{false, true} {
 				for _, tc := range []struct {
 					name    string
 					payload string
-					ignore  bool
 					code    ingestoptions.UploadErrorCode
 				}{
-					{"empty", "", false, ingestoptions.UploadErrorSourceIsEmpty},
-					{"empty-ignore-limit", "", true, ingestoptions.UploadErrorSourceIsEmpty},
-					{"boundary", "12345678", false, ""},
-					{"oversize", "123456789", false, ingestoptions.UploadErrorSourceSizeLimitExceed},
-					{"ignore-limit", "123456789", true, ""},
+					{"empty", "", ingestoptions.UploadErrorSourceIsEmpty},
+					{"nonempty", "123456789", ""},
 				} {
 					t.Run(fmt.Sprintf("%s/%s/file=%v/%s", method, format, file, tc.name), func(t *testing.T) {
 						requests := make(chan uploadRequest, 16)
@@ -55,8 +52,7 @@ func TestUploadSizeValidation(t *testing.T) {
 								io.NopCloser(iotest.OneByteReader(strings.NewReader(tc.payload))), format)
 						}
 						t.Cleanup(func() { _ = source.Close() })
-						u := newTestUploader(t, method, []string{server.URL + "/container"},
-							WithUploaderMaxDataSize(8), WithUploaderIgnoreSizeLimit(tc.ignore))
+						u := newTestUploader(t, method, []string{server.URL + "/container"})
 						blob, err := u.Upload(context.Background(), source)
 						if tc.code != "" {
 							var uploadErr *ingestoptions.UploadFailedError
@@ -100,21 +96,50 @@ func TestUploadSizeValidation(t *testing.T) {
 	}
 }
 
-func TestUploadSizeReaderBoundsReadsAndPreservesErrors(t *testing.T) {
-	raw := bytes.NewReader(bytes.Repeat([]byte("x"), 32))
-	checked := &uploadSizeReader{reader: raw, name: "input", max: 8}
-	_, err := io.ReadAll(checked)
-	var uploadErr *ingestoptions.UploadFailedError
-	if !errors.As(err, &uploadErr) || uploadErr.ErrorCode != ingestoptions.UploadErrorSourceSizeLimitExceed || raw.Len() != 23 {
-		t.Fatalf("limit must fail after at most max+1 source bytes: err=%v remaining=%d", err, raw.Len())
+type largeReportedUploadReader struct {
+	io.ReadCloser
+}
+
+func (largeReportedUploadReader) Len() int {
+	size := int64(4)*1024*1024*1024 + 1
+	return int(size)
+}
+
+func TestUploadWithoutSizeCap(t *testing.T) {
+	for _, method := range []ingestoptions.UploadMethod{ingestoptions.UploadMethodStorage, ingestoptions.UploadMethodLake} {
+		for _, knownSize := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/known=%t", method, knownSize), func(t *testing.T) {
+				if knownSize && strconv.IntSize < 64 {
+					t.Skip("reported size above 4 GiB requires 64-bit int")
+				}
+				requests := make(chan uploadRequest, 16)
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					recordUpload(t, requests, w, r)
+				}))
+				defer server.Close()
+				var reader io.ReadCloser = io.NopCloser(strings.NewReader("data"))
+				if knownSize {
+					reader = largeReportedUploadReader{reader}
+				}
+				source := ingestoptions.NewStreamSource(reader, ingestoptions.FormatCSV)
+				u := newTestUploader(t, method, []string{server.URL + "/container"})
+				blob, err := u.Upload(t.Context(), source)
+				if err != nil || blob == nil || len(requests) == 0 {
+					t.Fatalf("uncapped upload failed: blob=%v err=%v requests=%d", blob, err, len(requests))
+				}
+			})
+		}
 	}
+	}
+
+func TestUploadSourceReaderPreservesErrors(t *testing.T) {
 	want := errors.New("source read failed")
-	checked = &uploadSizeReader{
+	checked := &uploadSourceReader{
 		reader: io.MultiReader(strings.NewReader("data"), iotest.ErrReader(want)),
-		name:   "input", max: 1, ignore: true,
+		name:   "input",
 	}
-	_, err = io.ReadAll(checked)
+	_, err := io.ReadAll(checked)
 	if !errors.Is(err, want) {
-		t.Fatalf("ignoring size limit hid source error: %v", err)
+		t.Fatalf("upload reader hid source error: %v", err)
 	}
 }

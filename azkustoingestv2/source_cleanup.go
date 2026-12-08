@@ -10,7 +10,7 @@ import (
 )
 
 func closeIngestionSource(source ingestoptions.IngestionSource, logger *slog.Logger) {
-	// Internal wrappers borrow the source; the outer Ingest call owns cleanup.
+	// Internal wrappers borrow the source; the outer ingestion call owns cleanup.
 	switch s := source.(type) {
 	case *ingestoptions.FileSource:
 		if s == nil {

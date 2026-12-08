@@ -63,7 +63,7 @@ The architecture has three layers:
 │  IngestionSource (Blob/File/Stream)         │
 │  DataFormat, CompressionType                │
 │  UploadResult, IngestResponse               │
-│  S2SToken, ClientDetails                    │
+│  ClientDetails                              │
 └─────────────────────────────────────────────┘
 ```
 
@@ -128,7 +128,7 @@ The chart below shows which files depend on which. Build from bottom to top.
    │  constants.go          errors.go                     │
    │  compression.go        upload_method.go              │
    │  source.go             upload_result.go              │
-   │  s2s_token.go          client_details.go             │
+   │  client_details.go                                   │
    │  client.go (interfaces only)                         │
    │  path_utils.go         ingestion_utils.go            │
    └──────────────────────────────────────────────────────┘
@@ -143,7 +143,6 @@ constants.go            │ (none — stdlib only)
 errors.go               │ (none)
 compression.go          │ (none)
 upload_method.go        │ (none)
-s2s_token.go            │ (none)
 client_details.go       │ (none)
 source.go               │ compression.go
 upload_result.go        │ compression.go, source.go
@@ -157,7 +156,7 @@ ingestion_utils.go      │ compression.go, source.go
 retry.go                │ constants.go
 policy.go               │ constants.go
 request_properties.go   │ compression.go
-config_client.go        │ config_models.go, constants.go, s2s_token.go, client_details.go
+config_client.go        │ config_models.go, constants.go, client_details.go
 config_cache.go         │ config_client.go, config_models.go, container.go, constants.go
 uploader.go             │ source.go, compression.go, container.go, config_cache.go, retry.go, constants.go
 uploader_managed.go     │ uploader.go, config_cache.go, upload_method.go
@@ -181,7 +180,6 @@ Implement in this order. Run `go build ./...` after each phase to catch errors e
 | `errors.go`        | Error types: `IngestError`, `IngestRequestError`, `IngestClientError`, `IngestSizeLimitExceededError` |
 | `compression.go`   | `CompressionType` enum, `DataFormat` string enum with `String()` method |
 | `upload_method.go` | `UploadMethod` enum (Default, Storage, Lake)                    |
-| `s2s_token.go`     | `S2SToken` struct for Fabric Private Link                       |
 | `client_details.go`| `ClientDetails` struct with user/app/version info               |
 
 ### Phase 2 — Source Types & Results
@@ -307,26 +305,18 @@ func (r *RoundRobinContainerList) Next() *ExtendedContainerInfo {
 
 ### 6.3 Managed Streaming Policy
 
-Track per-table streaming errors behind a `sync.RWMutex`:
+The default policy keeps no per-table error history or cooldown state, matching
+the `azkustoingest` module. Each new call evaluates its own payload size and
+attempts streaming when eligible, even if a previous call was throttled or fell
+back to queued.
+Transient failures retry within the current call before queued fallback;
+permanent errors return without fallback. Retry backoff within a call is
+independent of subsequent-call routing.
 
-```go
-type tableState struct {
-    lastError     error
-    lastErrorTime time.Time
-    errorCode     string
-}
-
-type DefaultManagedStreamingPolicy struct {
-    mu                   sync.RWMutex
-    defaultToQueuedByTable map[string]*tableState
-    // ...
-}
-```
-
-The policy decides streaming vs queued based on:
-- Error code (`STREAMING_INGESTION_OFF` → long backoff)
-- Throttle (`THROTTLED` → short backoff)
-- Time elapsed since last error
+Default streaming retries use the `azkustoingest` module's one-second and
+two-second base intervals with +/-50% randomization. Draw fresh randomness when
+each retry delay is requested; do not cache randomized delays in a shared client
+policy.
 
 ### 6.4 Config Cache Lifecycle
 

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -152,5 +153,54 @@ func TestDefaultConfigurationCache_RefreshUsesMin(t *testing.T) {
 
 	if refreshAfter != 30*time.Minute {
 		t.Errorf("expected refresh interval 30m, got %v", refreshAfter)
+	}
+}
+
+func TestConfigurationRefreshPreservesSeparateDestinationHealth(t *testing.T) {
+	generation := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		generation++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(&ConfigurationResponse{
+			ContainerSettings: &ContainerSettings{
+				Containers: []ContainerInfo{
+					{Path: "https://first.blob.core.windows.net/container?sig=" + strconv.Itoa(generation)},
+					{Path: "https://second.blob.core.windows.net/container?sig=test"},
+				},
+				LakeFolders: []ContainerInfo{
+					{Path: "https://onelake.dfs.fabric.microsoft.com/workspace/first?sig=" + strconv.Itoa(generation)},
+					{Path: "https://onelake.dfs.fabric.microsoft.com/workspace/second?sig=test"},
+				},
+			},
+		})
+	}))
+	defer server.Close()
+	base := httpclient.NewBaseClient(nil, nil, httpclient.WithHTTPClient(server.Client()))
+	cache := NewDefaultConfigurationCache(NewConfigurationClient(server.URL, base))
+	defer cache.Close()
+	first, err := cache.GetConfiguration(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.StorageContainerList().ReportResult(first.StorageContainerList().Get(0), false)
+	first.LakeContainerList().ReportResult(first.LakeContainerList().Get(0), false)
+	cache.mu.Lock()
+	cache.cache.fetchedAt = time.Now().Add(-2 * time.Hour)
+	cache.mu.Unlock()
+	second, err := cache.GetConfiguration(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == second {
+		t.Fatal("test did not refresh configuration")
+	}
+	if second.storageHealth == second.lakeHealth {
+		t.Fatal("Blob and OneLake share health history")
+	}
+	if got := second.StorageContainerList().Ranked()[0]; got != second.StorageContainerList().Get(1) {
+		t.Fatal("Blob health was lost during refresh")
+	}
+	if got := second.LakeContainerList().Ranked()[0]; got != second.LakeContainerList().Get(1) {
+		t.Fatal("OneLake folder health was lost during refresh")
 	}
 }

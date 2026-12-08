@@ -74,13 +74,23 @@ func (p *CustomRetryPolicy) MaxRetries() int {
 	return len(p.delays)
 }
 
+type managedStreamingRetryPolicy struct {
+	*CustomRetryPolicy
+	random func() float64
+}
+
+func (p *managedStreamingRetryPolicy) GetDelay(attempt int) time.Duration {
+	base := float64(p.CustomRetryPolicy.GetDelay(attempt))
+	delta := ManagedStreamingRetryRandomizationFactor * base
+	// Match azkustoingest's exponential-backoff randomization, sampling on every retry.
+	return time.Duration(base - delta + p.random()*(2*delta+1))
+}
+
 // CreateDefaultManagedStreamingRetryPolicy creates the default retry policy
-// for managed streaming with exponential backoff and jitter.
+// for managed streaming with fresh, per-retry exponential-backoff jitter.
 func CreateDefaultManagedStreamingRetryPolicy() IngestRetryPolicy {
-	delays := make([]time.Duration, len(ManagedStreamingRetryDelays))
-	for i, base := range ManagedStreamingRetryDelays {
-		jitter := time.Duration(rand.Int63n(int64(ManagedStreamingRetryJitter)))
-		delays[i] = base + jitter
+	return &managedStreamingRetryPolicy{
+		CustomRetryPolicy: NewCustomRetryPolicy(append([]time.Duration(nil), ManagedStreamingRetryDelays...)),
+		random:            rand.Float64,
 	}
-	return NewCustomRetryPolicy(delays)
 }
