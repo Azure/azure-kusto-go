@@ -73,7 +73,7 @@ func main() {
     if err != nil {
         log.Fatal(err)
     }
-    fmt.Printf("Ingested via %s, operationID: %s\n", resp.Kind, resp.Response.OperationID)
+    fmt.Printf("Ingested via %s\n", resp.Kind)
 }
 ```
 
@@ -150,7 +150,9 @@ fmt.Printf("Ingestion completed: %+v\n", result)
 ```
 
 `PollForCompletion` is explicit: `EnableTracking` only enables service-side tracking,
-not background polling. Queued and managed clients implement `OperationPoller`;
+not background polling. Enable it when a queued operation ID is needed, including
+managed-streaming fallback. Direct streaming does not provide a tracked operation ID.
+Queued and managed clients implement `OperationPoller`;
 managed requests that used direct streaming cannot be polled. Defaults are a
 30-second interval and a 5-minute timeout. Context cancellation or an earlier
 context deadline stops polling, including an in-flight status request. Failed or
@@ -539,8 +541,21 @@ if present, or sends the request without bearer authentication.
 
 `WithHTTPClient` applies to both API and upload requests.
 
-Data Lake uploads use a single chunk-upload worker to avoid a race in the storage
-SDK. Blob chunk uploads continue to honor `WithMaxConcurrency`.
+Without an explicit override, Blob chunk uploads and parallel source uploads
+retain their default concurrency of **4**, while OneLake/Data Lake chunk uploads
+default to **1**. Setting `WithMaxConcurrency(n)` explicitly overrides all these
+limits.
+
+The default of **1** is a temporary workaround for a parallel chunk-upload race in
+the Azure Data Lake SDK (`github.com/Azure/azure-sdk-for-go/sdk/storage/azdatalake`),
+tracked in [Azure/azure-sdk-for-go#28211](https://github.com/Azure/azure-sdk-for-go/issues/28211).
+The race remains present in `azdatalake v1.7.1`; upgrading to that version does not
+remove the need for this workaround.
+Concurrent chunks update a shared byte counter used to calculate the final flush
+length. If you see `WARNING: DATA RACE` in `azdatalake/file/chunkwriting.go`, keep
+or explicitly set `WithMaxConcurrency(1)`. Higher values remain configurable, but
+can reintroduce the race with an affected dependency. Keep the value at **1** for
+OneLake/Data Lake uploads until the upstream SDK fix is available and verified.
 
 Azure SDKs retry individual transfer requests. Retrying an entire upload against
 another container additionally requires a seekable source; non-seekable sources
@@ -573,7 +588,7 @@ azkustoingestv2.NewQueuedClient(dmURL,
     azkustoingestv2.WithDefaultDatabase("mydb"),
     azkustoingestv2.WithDefaultTable("mytable"),
     azkustoingestv2.WithTokenProvider(tokenFunc),
-    azkustoingestv2.WithMaxConcurrency(4),         // Parallel uploads
+    azkustoingestv2.WithMaxConcurrency(1),         // Explicitly serialize Blob/Data Lake chunks and source uploads
     azkustoingestv2.WithConfigRefreshInterval(5*time.Minute),
     azkustoingestv2.WithHTTPClient(customClient),   // Custom HTTP client
 )
@@ -585,7 +600,7 @@ azkustoingestv2.NewQueuedClient(dmURL,
 | `WithTokenProvider` | Callback for fresh Kusto bearer tokens; required for authenticated calls. Never log tokens. |
 | `WithUploadTokenCredential` | Separate storage-scoped credential for OneLake uploads; does not replace the Kusto token provider. |
 | `WithUploadMethod` | `Default` follows advertised preference/available resources; `Storage` or `Lake` explicitly selects upload type. |
-| `WithMaxConcurrency` | Parallel upload limit; default 4. Not a limit on simultaneous calls made by your application. |
+| `WithMaxConcurrency` | Explicitly overrides chunk and parallel source upload concurrency. Without an override: Blob/source default 4; OneLake/Data Lake chunks default 1 for the upstream race workaround. Not a limit on simultaneous calls made by your application. |
 | `WithQueuedSubmitRetryPolicy` | Safe queued DM submission retries, including managed fallback. Default two retries (three attempts), ten seconds apart plus jitter; zero retries disables. Does not retry uploads or status polling. |
 | `WithConfigRefreshInterval` | Requested configuration refresh interval; default one hour. Advertised resource expiry may require earlier refresh. |
 | `WithHTTPClient` | Custom HTTP client/transport for API and upload calls, including instrumentation. |

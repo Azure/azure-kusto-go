@@ -70,8 +70,9 @@ func TestQueuedSubmitRetryClassification(t *testing.T) {
 				return &http.Response{StatusCode: status, Header: make(http.Header), Body: responseBody, Request: r}, nil
 			}))
 			request := &ingestRequest{
-				Timestamp: "2026-12-08T20:00:00Z",
-				Blobs:     []ingestBlob{{URL: "https://storage.blob.core.windows.net/c/data.csv?sig=test", SourceID: "source-id"}},
+				Timestamp:  "2026-12-08T20:00:00Z",
+				Blobs:      []ingestBlob{{URL: "https://storage.blob.core.windows.net/c/data.csv?sig=test", SourceID: "source-id"}},
+				Properties: ingestRequestPayload{EnableTracking: true},
 			}
 			response, err := client.submitWithRetries(context.Background(), "db", "table", request)
 			if tc.retry {
@@ -415,9 +416,9 @@ func TestQueuedSubmitRetriesExistingSources(t *testing.T) {
 			}
 			var response *ingestoptions.ExtendedIngestResponse
 			if count == 1 {
-				response, err = client.FromFile(context.Background(), sources[0].BlobPath(), Database("db"), Table("table"))
+				response, err = client.FromFile(context.Background(), sources[0].BlobPath(), Database("db"), Table("table"), EnableTracking())
 			} else {
-				response, err = client.IngestBlobs(context.Background(), sources, Database("db"), Table("table"))
+				response, err = client.IngestBlobs(context.Background(), sources, Database("db"), Table("table"), EnableTracking())
 			}
 			if err != nil || response == nil || response.Response.OperationID != "accepted" {
 				t.Fatalf("existing sources failed: response=%+v error=%v", response, err)
@@ -428,6 +429,9 @@ func TestQueuedSubmitRetriesExistingSources(t *testing.T) {
 			var request ingestRequest
 			if err := json.Unmarshal(requests[0], &request); err != nil || len(request.Blobs) != count {
 				t.Fatalf("incorrect source batch: %+v error=%v", request, err)
+			}
+			if !request.Properties.EnableTracking {
+				t.Fatal("operation-ID submission must enable tracking")
 			}
 			if count > 1 {
 				for i, blob := range request.Blobs {

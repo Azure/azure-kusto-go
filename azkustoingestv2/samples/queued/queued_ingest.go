@@ -114,6 +114,7 @@ func ingestMultipleBlobs(ctx context.Context, client *azkustoingestv2.QueuedInge
 		Format:              ingestoptions.FormatJSON,
 		IngestionMappingRef: "Logs_mapping",
 		SkipBatching:        true,
+		EnableTracking:      true,
 	}
 
 	// Check how many blobs can be submitted in one request

@@ -28,16 +28,20 @@ type ManagedUploader struct {
 type ManagedUploaderOption func(*managedUploaderConfig)
 
 type managedUploaderConfig struct {
-	maxConcurrency  int
-	configCache     config.ConfigurationCache
-	uploadMethod    ingestoptions.UploadMethod
-	tokenCredential azcore.TokenCredential
-	httpClient      *http.Client
+	maxConcurrency      int
+	dataLakeConcurrency int
+	configCache         config.ConfigurationCache
+	uploadMethod        ingestoptions.UploadMethod
+	tokenCredential     azcore.TokenCredential
+	httpClient          *http.Client
 }
 
 // WithUploaderMaxConcurrency sets the max upload concurrency.
 func WithUploaderMaxConcurrency(n int) ManagedUploaderOption {
-	return func(c *managedUploaderConfig) { c.maxConcurrency = n }
+	return func(c *managedUploaderConfig) {
+		c.maxConcurrency = n
+		c.dataLakeConcurrency = n
+	}
 }
 
 // WithUploaderConfigCache sets the configuration cache.
@@ -63,8 +67,9 @@ func WithUploaderHTTPClient(client *http.Client) ManagedUploaderOption {
 // NewManagedUploader creates a new ManagedUploader with the given options.
 func NewManagedUploader(opts ...ManagedUploaderOption) (*ManagedUploader, error) {
 	cfg := &managedUploaderConfig{
-		maxConcurrency: ingestoptions.UploadContainerMaxConcurrency,
-		uploadMethod:   ingestoptions.UploadMethodDefault,
+		maxConcurrency:      ingestoptions.UploadContainerMaxConcurrency,
+		dataLakeConcurrency: 1,
+		uploadMethod:        ingestoptions.UploadMethodDefault,
 	}
 	for _, opt := range opts {
 		opt(cfg)
@@ -77,6 +82,7 @@ func NewManagedUploader(opts ...ManagedUploaderOption) (*ManagedUploader, error)
 	}
 	base := NewContainerUploaderBase(
 		cfg.maxConcurrency,
+		cfg.dataLakeConcurrency,
 		cfg.configCache,
 		cfg.uploadMethod,
 	)

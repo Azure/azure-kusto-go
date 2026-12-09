@@ -53,8 +53,14 @@ func TestTableLifecycleAndQuery(t *testing.T) {
 		commands = append(commands, payload.Statement)
 		switch r.URL.Path {
 		case "/v1/rest/mgmt":
+			if timeout := payload.Properties.Options["servertimeout"]; timeout != "01:00:00" {
+				t.Errorf("management server timeout = %q, want 01:00:00", timeout)
+			}
 			fmt.Fprint(w, `{"Tables":[{"Columns":[{"ColumnName":"Count"}],"Rows":[[0]]}]}`)
 		case "/v1/rest/query":
+			if timeout := payload.Properties.Options["servertimeout"]; timeout != "" {
+				t.Errorf("query unexpectedly inherited management timeout %q", timeout)
+			}
 			fmt.Fprint(w, `{"Tables":[{"Columns":[{"ColumnName":"Value"},{"ColumnName":"ID"}],"Rows":[["first",9007199254740993]]}]}`)
 		default:
 			t.Errorf("unexpected REST path %s", r.URL.Path)

@@ -70,13 +70,19 @@ func (c *Client) Query(ctx context.Context, query string) ([]Table, error) {
 }
 
 func (c *Client) execute(ctx context.Context, path, statement string) ([]Table, error) {
+	options := map[string]string{"query_results_cache_max_age": "00:00:00"}
+	if path == "/v1/rest/mgmt" {
+		if _, bounded := ctx.Deadline(); !bounded {
+			options["servertimeout"] = "01:00:00"
+		}
+	}
 	body, err := json.Marshal(struct {
 		Database   string                       `json:"db"`
 		Statement  string                       `json:"csl"`
 		Properties map[string]map[string]string `json:"properties"`
 	}{
 		Database: c.database, Statement: statement,
-		Properties: map[string]map[string]string{"Options": {"query_results_cache_max_age": "00:00:00"}},
+		Properties: map[string]map[string]string{"Options": options},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("encoding E2E REST request: %w", err)

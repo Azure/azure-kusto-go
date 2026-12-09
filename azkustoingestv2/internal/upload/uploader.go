@@ -40,12 +40,13 @@ const maxUploadAttempts = 3
 
 // ContainerUploaderBase provides common upload functionality with retry and container cycling.
 type ContainerUploaderBase struct {
-	maxConcurrency   int
-	configCache      config.ConfigurationCache
-	uploadMethod     ingestoptions.UploadMethod
-	selectContainers selectContainersFunc
-	tokenCredential  azcore.TokenCredential
-	clientOptions    policy.ClientOptions
+	maxConcurrency      int
+	dataLakeConcurrency int
+	configCache         config.ConfigurationCache
+	uploadMethod        ingestoptions.UploadMethod
+	selectContainers    selectContainersFunc
+	tokenCredential     azcore.TokenCredential
+	clientOptions       policy.ClientOptions
 
 	logger *slog.Logger
 }
@@ -53,14 +54,16 @@ type ContainerUploaderBase struct {
 // NewContainerUploaderBase creates a new ContainerUploaderBase.
 func NewContainerUploaderBase(
 	maxConcurrency int,
+	dataLakeConcurrency int,
 	configCache config.ConfigurationCache,
 	uploadMethod ingestoptions.UploadMethod,
 ) *ContainerUploaderBase {
 	return &ContainerUploaderBase{
-		maxConcurrency: maxConcurrency,
-		configCache:    configCache,
-		uploadMethod:   uploadMethod,
-		logger:         slog.Default(),
+		maxConcurrency:      maxConcurrency,
+		dataLakeConcurrency: dataLakeConcurrency,
+		configCache:         configCache,
+		uploadMethod:        uploadMethod,
+		logger:              slog.Default(),
 	}
 }
 

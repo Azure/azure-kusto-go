@@ -37,7 +37,7 @@ type clientConfig struct {
 
 	// Uploader options
 	UploadMethod   ingestoptions.UploadMethod
-	MaxConcurrency int
+	MaxConcurrency *int
 
 	QueuedSubmitRetryPolicy ingestoptions.IngestRetryPolicy
 
@@ -84,9 +84,11 @@ func WithUploadMethod(m ingestoptions.UploadMethod) ClientOption {
 	return func(c *clientConfig) { c.UploadMethod = m }
 }
 
-// WithMaxConcurrency sets the maximum concurrency for parallel uploads.
+// WithMaxConcurrency overrides concurrency for Blob/Data Lake chunks and parallel source uploads.
+// Without an override, Blob/source concurrency is 4 and Data Lake chunk concurrency is 1.
+// Values above 1 can trigger the storage SDK's Data Lake chunk-upload race.
 func WithMaxConcurrency(n int) ClientOption {
-	return func(c *clientConfig) { c.MaxConcurrency = n }
+	return func(c *clientConfig) { c.MaxConcurrency = &n }
 }
 
 // WithQueuedSubmitRetryPolicy configures retries of safe queued DM submissions,
@@ -127,7 +129,6 @@ func WithClientDetails(details *ingestoptions.ClientDetails) ClientOption {
 func defaultClientConfig() *clientConfig {
 	return &clientConfig{
 		UploadMethod:            ingestoptions.UploadMethodDefault,
-		MaxConcurrency:          ingestoptions.UploadContainerMaxConcurrency,
 		QueuedSubmitRetryPolicy: defaultQueuedSubmitRetryPolicy(),
 		ConfigRefreshInterval:   ingestoptions.DefaultConfigurationRefreshInterval,
 	}
@@ -178,13 +179,16 @@ func NewQueuedClient(dmURL string, opts ...ClientOption) (*QueuedIngestClient, e
 		config.WithCacheRefreshInterval(cfg.ConfigRefreshInterval),
 	)
 
-	uploader, err := upload.NewManagedUploader(
+	uploaderOpts := []upload.ManagedUploaderOption{
 		upload.WithUploaderConfigCache(configCache),
-		upload.WithUploaderMaxConcurrency(cfg.MaxConcurrency),
 		upload.WithUploaderUploadMethod(cfg.UploadMethod),
 		upload.WithUploaderTokenCredential(cfg.UploadTokenCredential),
 		upload.WithUploaderHTTPClient(cfg.HTTPClient),
-	)
+	}
+	if cfg.MaxConcurrency != nil {
+		uploaderOpts = append(uploaderOpts, upload.WithUploaderMaxConcurrency(*cfg.MaxConcurrency))
+	}
+	uploader, err := upload.NewManagedUploader(uploaderOpts...)
 	if err != nil {
 		configCache.Close()
 		return nil, err
@@ -242,13 +246,16 @@ func NewManagedStreamingClient(dmURL, engineURL string, opts ...ClientOption) (*
 		config.WithCacheRefreshInterval(cfg.ConfigRefreshInterval),
 	)
 
-	uploader, err := upload.NewManagedUploader(
+	uploaderOpts := []upload.ManagedUploaderOption{
 		upload.WithUploaderConfigCache(configCache),
-		upload.WithUploaderMaxConcurrency(cfg.MaxConcurrency),
 		upload.WithUploaderUploadMethod(cfg.UploadMethod),
 		upload.WithUploaderTokenCredential(cfg.UploadTokenCredential),
 		upload.WithUploaderHTTPClient(cfg.HTTPClient),
-	)
+	}
+	if cfg.MaxConcurrency != nil {
+		uploaderOpts = append(uploaderOpts, upload.WithUploaderMaxConcurrency(*cfg.MaxConcurrency))
+	}
+	uploader, err := upload.NewManagedUploader(uploaderOpts...)
 	if err != nil {
 		configCache.Close()
 		return nil, err

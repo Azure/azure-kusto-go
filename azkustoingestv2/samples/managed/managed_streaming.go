@@ -73,7 +73,8 @@ func ingestSmallData(ctx context.Context, client *azkustoingestv2.ManagedStreami
 
 	resp, err := client.FromReader(ctx, strings.NewReader(csvData),
 		azkustoingestv2.Database(database), azkustoingestv2.Table(table),
-		azkustoingestv2.FileFormat(azkustoingestv2.CSV))
+		azkustoingestv2.FileFormat(azkustoingestv2.CSV),
+		azkustoingestv2.EnableTracking())
 	if err != nil {
 		log.Fatalf("Small data ingestion failed: %v", err)
 	}
@@ -89,7 +90,8 @@ func ingestLargeData(ctx context.Context, client *azkustoingestv2.ManagedStreami
 	resp, err := client.FromReader(ctx, strings.NewReader(bigRow),
 		azkustoingestv2.Database(database), azkustoingestv2.Table(table),
 		azkustoingestv2.FileFormat(azkustoingestv2.CSV),
-		azkustoingestv2.DontCompress())
+		azkustoingestv2.DontCompress(),
+		azkustoingestv2.EnableTracking())
 	if err != nil {
 		// Note: This may fail if blob upload isn't configured.
 		// In production, the queued path uploads to blob storage first.
@@ -109,7 +111,8 @@ func ingestJSON(ctx context.Context, client *azkustoingestv2.ManagedStreamingIng
 
 	resp, err := client.FromReader(ctx, strings.NewReader(jsonData),
 		azkustoingestv2.Database(database), azkustoingestv2.Table(table),
-		azkustoingestv2.IngestionMappingRef("Logs_mapping", azkustoingestv2.MultiJSON))
+		azkustoingestv2.IngestionMappingRef("Logs_mapping", azkustoingestv2.MultiJSON),
+		azkustoingestv2.EnableTracking())
 	if err != nil {
 		log.Fatalf("JSON ingestion failed: %v", err)
 	}
@@ -121,6 +124,7 @@ func ingestWithBuilder(ctx context.Context, client *azkustoingestv2.ManagedStrea
 	// Use the builder pattern for cleaner property construction
 	props, err := ingestoptions.NewIngestRequestPropertiesBuilder().
 		WithFormat(ingestoptions.FormatCSV).
+		WithTracking(true).
 		WithIgnoreFirstRecord(true). // Skip header row
 		WithTags([]string{"ingest-by:unique-run-1"}).
 		WithIfNotExists([]string{"unique-run-1"}). // Idempotent ingestion

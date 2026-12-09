@@ -106,6 +106,7 @@ func TestQueuedIngest_BlobSource_PostsCorrectPayload(t *testing.T) {
 
 	props := &ingestoptions.IngestRequestProperties{
 		Format:              ingestoptions.FormatCSV,
+		EnableTracking:      true,
 		IgnoreFirstRecord:   true,
 		SkipBatching:        true,
 		Tags:                []string{"env:test", "ingest-by:batch-1"},
@@ -166,6 +167,9 @@ func TestQueuedIngest_BlobSource_PostsCorrectPayload(t *testing.T) {
 
 	// Check properties
 	props2 := reqBody["properties"].(map[string]interface{})
+	if props2["enableTracking"] != true {
+		t.Error("operation-ID submission must request enableTracking=true")
+	}
 	if props2["format"] != "csv" {
 		t.Errorf("expected format 'csv', got %q", props2["format"])
 	}

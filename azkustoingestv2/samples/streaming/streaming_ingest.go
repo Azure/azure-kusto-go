@@ -75,7 +75,7 @@ func ingestFromFile(ctx context.Context, client *azkustoingestv2.StreamingIngest
 		log.Fatalf("Streaming ingestion from file failed: %v", err)
 	}
 
-	fmt.Printf("  Success! Kind=%s, OperationID=%s\n", resp.Kind, resp.Response.OperationID)
+	fmt.Printf("  Success! Kind=%s\n", resp.Kind)
 }
 
 func ingestFromStream(ctx context.Context, client *azkustoingestv2.StreamingIngestClient, database, table string) {
@@ -92,7 +92,7 @@ func ingestFromStream(ctx context.Context, client *azkustoingestv2.StreamingInge
 		log.Fatalf("Streaming ingestion from stream failed: %v", err)
 	}
 
-	fmt.Printf("  Success! Kind=%s, OperationID=%s\n", resp.Kind, resp.Response.OperationID)
+	fmt.Printf("  Success! Kind=%s\n", resp.Kind)
 }
 
 func staticTokenProvider(token string) func(ctx context.Context) (string, error) {

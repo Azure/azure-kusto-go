@@ -101,7 +101,7 @@ func newEnvironment(t *testing.T, streaming bool) *environment {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	t.Cleanup(cancel)
-	httpClient := &http.Client{Timeout: 30 * time.Second}
+	httpClient := &http.Client{}
 	t.Cleanup(httpClient.CloseIdleConnections)
 	tokenProvider, err := e2ehelpers.TokenProviderFromEnvironment(ctx, engineURL, httpClient)
 	if err != nil {
@@ -125,10 +125,8 @@ func newEnvironment(t *testing.T, streaming bool) *environment {
 	}
 	env.options = append(env.options, azkustoingestv2.WithDefaultTable(env.table))
 	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := queryClient.DropTable(cleanupCtx, env.table); err != nil {
-			t.Errorf("dropping E2E table %s: %v", env.table, err)
+		if err := queryClient.DropTable(context.Background(), env.table); err != nil {
+			t.Logf("WARNING: dropping E2E table %s failed: %v", env.table, err)
 		}
 	})
 	if err := queryClient.CreateTable(ctx, env.table, "(ID:int, Value:string)", streaming); err != nil {
@@ -146,7 +144,7 @@ func (e *environment) ingestAndVerify(t *testing.T, client azkustoingestv2.Inges
 	})
 	options := []azkustoingestv2.FileOption{azkustoingestv2.FileFormat(azkustoingestv2.CSV)}
 	if wantKind == ingestoptions.IngestKindQueued {
-		options = append(options, azkustoingestv2.FlushImmediately())
+		options = append(options, azkustoingestv2.FlushImmediately(), azkustoingestv2.EnableTracking())
 	}
 	resp, err := client.FromReader(e.ctx, strings.NewReader("1,first\n2,second\n3,third\n"), options...)
 	if err != nil {

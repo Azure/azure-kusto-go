@@ -28,6 +28,32 @@ import (
 
 type oneLakeCredential struct{}
 
+func TestClientRejectsZeroUploadConcurrency(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		new  func() (io.Closer, error)
+	}{
+		{"queued", func() (io.Closer, error) {
+			return NewQueuedClient("https://cluster.kusto.windows.net", WithMaxConcurrency(0))
+		}},
+		{"managed", func() (io.Closer, error) {
+			return NewManagedStreamingClient("https://cluster.kusto.windows.net",
+				"https://cluster.kusto.windows.net", WithMaxConcurrency(0))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, err := tc.new()
+			if err == nil {
+				_ = client.Close()
+				t.Fatal("explicit zero concurrency must not be treated as an omitted option")
+			}
+			if !strings.Contains(err.Error(), "upload concurrency must be between 1 and 65535") {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
 func (oneLakeCredential) GetToken(context.Context, azpolicy.TokenRequestOptions) (azcore.AccessToken, error) {
 	return azcore.AccessToken{Token: "storage-token", ExpiresOn: time.Now().Add(time.Hour)}, nil
 }

@@ -260,6 +260,121 @@ func TestUploadDispatchAndCompression(t *testing.T) {
 	}
 }
 
+func TestBlobUploadPreservesDefaultConcurrency(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	allBlocks := make(chan struct{})
+	var blocks atomic.Int32
+	var committed bool
+	u := newTestUploader(t, ingestoptions.UploadMethodStorage, []string{"https://example.test/container"})
+	u.clientOptions.Transport = uploadTransportFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Body != nil {
+			defer req.Body.Close()
+			if _, err := io.Copy(io.Discard, req.Body); err != nil {
+				return nil, err
+			}
+		}
+		switch req.URL.Query().Get("comp") {
+		case "block":
+			if blocks.Add(1) == 4 {
+				close(allBlocks)
+			}
+			select {
+			case <-allBlocks:
+			case <-req.Context().Done():
+				return nil, req.Context().Err()
+			}
+		case "blocklist":
+			committed = true
+		default:
+			t.Errorf("unexpected Blob upload request: %s", req.URL.Path)
+		}
+		return &http.Response{StatusCode: http.StatusCreated, Header: make(http.Header),
+			Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+	})
+	payload := bytes.NewReader(make([]byte, int(4*ingestoptions.UploadBlockSizeBytes)))
+	if err := u.uploadUsingBlobAPI(ctx, "https://example.test/container/data.csv", payload); err != nil {
+		t.Fatal(err)
+	}
+	if blocks.Load() != 4 || !committed {
+		t.Fatalf("blocks=%d committed=%t, want four overlapping blocks followed by a commit", blocks.Load(), committed)
+	}
+}
+
+func TestDataLakeUploadHonorsConcurrencyOption(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	firstAppend := make(chan struct{})
+	bothAppends := make(chan struct{})
+	var appends atomic.Int32
+	var flushed bool
+	u := newTestUploader(t, ingestoptions.UploadMethodLake, []string{"https://example.test/workspace/folder"},
+		WithUploaderMaxConcurrency(2))
+	u.clientOptions.Transport = uploadTransportFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Body != nil {
+			defer req.Body.Close()
+			if _, err := io.Copy(io.Discard, req.Body); err != nil {
+				return nil, err
+			}
+		}
+		status := http.StatusCreated
+		switch req.URL.Query().Get("action") {
+		case "append":
+			switch appends.Add(1) {
+			case 1:
+				close(firstAppend)
+			case 2:
+				close(bothAppends)
+			}
+			select {
+			case <-bothAppends:
+			case <-req.Context().Done():
+				return nil, req.Context().Err()
+			}
+			status = http.StatusAccepted
+		case "flush":
+			flushed = true
+			if position := req.URL.Query().Get("position"); position != fmt.Sprint(ingestoptions.UploadBlockSizeBytes+1) {
+				t.Errorf("unexpected flush position %s", position)
+			}
+			status = http.StatusOK
+		}
+		return &http.Response{StatusCode: status, Header: make(http.Header),
+			Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+	})
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := writer.Write(make([]byte, int(ingestoptions.UploadBlockSizeBytes)))
+		if err == nil {
+			// Order counter updates to avoid the upstream race while testing overlapping appends.
+			select {
+			case <-firstAppend:
+			case <-ctx.Done():
+				err = ctx.Err()
+			}
+		}
+		if err == nil {
+			_, err = writer.Write([]byte("x"))
+		}
+		writer.CloseWithError(err)
+		writeDone <- err
+	}()
+	err := u.uploadUsingDataLakeAPI(ctx, "https://example.test/workspace/folder/data.csv", reader)
+	if err != nil {
+		cancel()
+	}
+	reader.CloseWithError(err)
+	writeErr := <-writeDone
+	if err != nil || writeErr != nil {
+		t.Fatalf("configured parallel upload failed: upload=%v source=%v", err, writeErr)
+	}
+	if appends.Load() != 2 || !flushed {
+		t.Fatalf("appends=%d flushed=%t, want two overlapping appends followed by a flush", appends.Load(), flushed)
+	}
+}
+
 type uploadCredential struct {
 	scopes chan []string
 }
