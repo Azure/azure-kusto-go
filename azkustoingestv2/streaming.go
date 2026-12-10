@@ -116,7 +116,12 @@ func (c *StreamingIngestClient) ingest(ctx context.Context, database, table stri
 		if err != nil {
 			return nil, err
 		}
-		defer data.closeAndWait()
+		defer func() {
+			data.Close()
+			// Closing owned input unblocks active reads; borrowed and managed sources stay open.
+			closeIngestionSource(s, c.logger)
+			data.closeAndWait()
+		}()
 		_, err = c.apiClient.PostStreamingIngest(
 			ctx, database, table,
 			data, "application/octet-stream",

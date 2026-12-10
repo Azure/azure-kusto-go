@@ -524,6 +524,11 @@ func TestNormalizeIngestProperties(t *testing.T) {
 		{"binary-file", "data.parquet", true, ingestoptions.FormatUnknown, ingestoptions.FormatUnknown, ingestoptions.FormatParquet, true},
 		{"gzip-extension", "data.json.gzip", true, ingestoptions.FormatUnknown, ingestoptions.FormatUnknown, ingestoptions.FormatJSON, false},
 		{"blob-url-query", "https://storage/DATA.JSON.zip?sig=token&filename=data.csv", false, ingestoptions.FormatUnknown, ingestoptions.FormatUnknown, ingestoptions.FormatJSON, false},
+		{"blob-semicolon-auth", "https://storage/data.json;managed_identity=system", false, ingestoptions.FormatUnknown, ingestoptions.FormatUnknown, ingestoptions.FormatJSON, true},
+		{"blob-gzip-semicolon-auth", "https://storage/DATA.JSON.GZ;managed_identity=system", false, ingestoptions.FormatUnknown, ingestoptions.FormatUnknown, ingestoptions.FormatJSON, false},
+		{"blob-multiple-semicolons", "https://storage/data.json.zip;token=first;second", false, ingestoptions.FormatUnknown, ingestoptions.FormatUnknown, ingestoptions.FormatJSON, true},
+		{"blob-query-preserves-semicolons", "https://storage/data;managed_identity=literal.json.gz?sig=token", false, ingestoptions.FormatUnknown, ingestoptions.FormatUnknown, ingestoptions.FormatJSON, true},
+		{"file-preserves-semicolons", "data;managed_identity=literal.json.gz", true, ingestoptions.FormatUnknown, ingestoptions.FormatUnknown, ingestoptions.FormatJSON, true},
 		{"unknown-extension", "https://storage/data.unknown", false, ingestoptions.FormatUnknown, ingestoptions.FormatUnknown, ingestoptions.FormatCSV, true},
 		{"stream-source-format", "", false, ingestoptions.FormatJSON, ingestoptions.FormatUnknown, ingestoptions.FormatJSON, true},
 		{"stream-default", "", false, ingestoptions.FormatUnknown, ingestoptions.FormatUnknown, ingestoptions.FormatCSV, true},
@@ -559,6 +564,9 @@ func TestNormalizeIngestProperties(t *testing.T) {
 			if source.Format() != tc.source {
 				t.Fatal("source format was mutated")
 			}
+			if blob, ok := source.(*ingestoptions.BlobSource); ok && blob.BlobPath() != tc.path {
+				t.Fatal("blob URI was mutated")
+			}
 		})
 	}
 }
@@ -593,6 +601,7 @@ func TestQueuedBatchResolvesUnknownFormats(t *testing.T) {
 		wantErr bool
 	}{
 		{"same-inferred-format", "b.json.gz", ingestoptions.FormatUnknown, false},
+		{"same-inferred-authenticated-format", "b.json.gz;managed_identity=system", ingestoptions.FormatUnknown, false},
 		{"different-inferred-formats", "b.csv", ingestoptions.FormatUnknown, true},
 		{"explicit-request-format", "b.csv", ingestoptions.FormatJSON, false},
 	} {

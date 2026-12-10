@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -50,6 +51,7 @@ func WithSkipSecurityChecks(skip bool) Option {
 }
 
 // WithHTTPClient sets a custom http.Client.
+// HTTPS-to-HTTP redirects remain blocked without modifying the supplied client.
 func WithHTTPClient(c *http.Client) Option {
 	return func(b *BaseClient) { b.httpClient = c }
 }
@@ -104,7 +106,7 @@ func (c *BaseClient) DoWithHeaders(ctx context.Context, method, url string, body
 		return nil, err
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := doWithRedirectProtection(c.httpClient, req)
 	if err != nil {
 		return resp, &TransportError{Cause: err}
 	}
@@ -179,6 +181,26 @@ func (c *BaseClient) setAuth(ctx context.Context, req *http.Request) error {
 	}
 
 	return nil
+}
+
+func doWithRedirectProtection(client *http.Client, req *http.Request) (*http.Response, error) {
+	privateClient := *client
+	checkRedirect := client.CheckRedirect
+	privateClient.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if checkRedirect != nil {
+			if err := checkRedirect(next, via); err != nil {
+				return err
+			}
+		} else if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		// Check after the caller's policy, which may rewrite the destination.
+		if len(via) > 0 && via[len(via)-1].URL.Scheme == "https" && next.URL.Scheme == "http" {
+			return ingestoptions.NewIngestClientError("cannot follow redirect from HTTPS to HTTP", nil, true)
+		}
+		return nil
+	}
+	return privateClient.Do(req)
 }
 
 // HTTPClient returns the underlying http.Client.

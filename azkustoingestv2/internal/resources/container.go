@@ -58,11 +58,9 @@ func (r *RoundRobinContainerList) Ranked() []*ExtendedContainerInfo {
 	if len(r.containers) == 0 {
 		return nil
 	}
-	start := r.nextIndex()
-	ordered := make([]*ExtendedContainerInfo, 0, len(r.containers))
-	ordered = append(ordered, r.containers[start:]...)
-	ordered = append(ordered, r.containers[:start]...)
-	r.health.rank(ordered)
+	ordered := r.All()
+	// Tier rotation must use the full turn, not an index modulo the entire list.
+	r.health.rank(ordered, r.currentIndex.Add(1))
 	return ordered
 }
 

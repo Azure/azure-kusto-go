@@ -39,6 +39,9 @@ func resolveIngestFormat(source ingestoptions.IngestionSource, requested ingesto
 		name = s.BlobPath()
 		if u, err := url.Parse(name); err == nil && u.Host != "" {
 			name = u.Path
+			if u.RawQuery == "" {
+				name, _, _ = strings.Cut(name, ";")
+			}
 		}
 	}
 	name = strings.ToLower(name)

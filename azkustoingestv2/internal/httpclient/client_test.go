@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -219,6 +220,172 @@ func (b *endpointRequestBody) Close() error {
 
 func (f endpointTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
+}
+
+func TestBaseClientBlocksHTTPSRedirectDowngrade(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		metadata bool
+		extraHop bool
+		skip     bool
+	}{
+		{"service", false, false, false},
+		{"service-later-hop", false, true, false},
+		{"service-security-bypass", false, false, true},
+		{"metadata", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origin := metadataTestURL()
+			plainRequests, tokenCalls, redirectChecks := 0, 0, 0
+			httpClient := &http.Client{
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					redirectChecks++
+					return nil
+				},
+				Transport: endpointTransport(func(req *http.Request) (*http.Response, error) {
+					if req.Body != nil {
+						req.Body.Close()
+					}
+					if req.URL.Scheme == "http" {
+						plainRequests++
+						return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: req}, nil
+					}
+					if req.URL.Path == authMetadataPath && !tc.metadata {
+						return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: req}, nil
+					}
+					if tc.metadata {
+						assertHeader(t, req.Header, "Authorization", "")
+					} else {
+						assertHeader(t, req.Header, "Authorization", "Bearer token")
+					}
+					target := "http://" + req.URL.Host + req.URL.Path
+					if tc.extraHop && req.URL.Path == "/start" {
+						target = origin + "/middle"
+					}
+					return &http.Response{StatusCode: http.StatusTemporaryRedirect,
+						Header: http.Header{"Location": []string{target}},
+						Body:   http.NoBody, Request: req}, nil
+				}),
+			}
+			client := NewBaseClient(func(context.Context) (string, error) {
+				tokenCalls++
+				return "token", nil
+			}, nil, WithHTTPClient(httpClient), WithSkipSecurityChecks(tc.skip))
+			response, err := client.Do(t.Context(), http.MethodPost, origin+"/start", strings.NewReader("payload"), "")
+			if response != nil {
+				response.Body.Close()
+			}
+			var clientErr *ingestoptions.IngestClientError
+			if !errors.As(err, &clientErr) || !clientErr.IsPermanent || plainRequests != 0 {
+				t.Fatalf("downgrade must fail before any plaintext request: err=%v plainRequests=%d", err, plainRequests)
+			}
+			wantTokens := 1
+			if tc.metadata {
+				wantTokens = 0
+			}
+			if tokenCalls != wantTokens {
+				t.Fatalf("token calls = %d, want %d", tokenCalls, wantTokens)
+			}
+			previousChecks := redirectChecks
+			if err := httpClient.CheckRedirect(nil, nil); err != nil || redirectChecks != previousChecks+1 {
+				t.Fatalf("caller redirect policy was modified: err=%v calls=%d", err, redirectChecks)
+			}
+		})
+	}
+}
+
+func TestBaseClientPreservesRedirectPolicy(t *testing.T) {
+	policyError := errors.New("caller rejected redirect")
+	for _, tc := range []struct {
+		name        string
+		scheme      string
+		target      string
+		auth        bool
+		redirects   int
+		policy      func(*http.Request, []*http.Request) error
+		wantErr     error
+		wantStatus  int
+		wantCalls   int
+		wantLimit   bool
+		wantBlocked bool
+	}{
+		{name: "https", scheme: "https", target: "https", auth: true, redirects: 1, wantStatus: http.StatusOK, wantCalls: 2},
+		{name: "http-without-auth", scheme: "http", target: "http", redirects: 1, wantStatus: http.StatusOK, wantCalls: 2},
+		{name: "upgrade-without-auth", scheme: "http", target: "https", redirects: 1, wantStatus: http.StatusOK, wantCalls: 2},
+		{name: "caller-error", scheme: "https", target: "https", auth: true, redirects: 1,
+			policy: func(*http.Request, []*http.Request) error { return policyError }, wantErr: policyError, wantCalls: 1},
+		{name: "caller-stops", scheme: "https", target: "https", auth: true, redirects: 1,
+			policy:     func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			wantStatus: http.StatusTemporaryRedirect, wantCalls: 1},
+		{name: "caller-rewrites-destination", scheme: "https", target: "https", auth: true, redirects: 1,
+			policy:    func(req *http.Request, _ []*http.Request) error { req.URL.Scheme = "http"; return nil },
+			wantCalls: 1, wantBlocked: true},
+		{name: "default-limit", scheme: "https", target: "https", auth: true, redirects: 12, wantCalls: 10, wantLimit: true},
+		{name: "caller-allows-longer-chain", scheme: "https", target: "https", auth: true, redirects: 12,
+			policy: func(*http.Request, []*http.Request) error { return nil }, wantStatus: http.StatusOK, wantCalls: 13},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			httpClient := &http.Client{
+				CheckRedirect: tc.policy,
+				Transport: endpointTransport(func(req *http.Request) (*http.Response, error) {
+					if req.URL.Path == authMetadataPath {
+						assertHeader(t, req.Header, "Authorization", "")
+						return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: req}, nil
+					}
+					calls++
+					if tc.auth {
+						assertHeader(t, req.Header, "Authorization", "Bearer token")
+					}
+					hop, err := strconv.Atoi(strings.TrimPrefix(req.URL.Path, "/"))
+					if err != nil {
+						return nil, err
+					}
+					if hop < tc.redirects {
+						return &http.Response{StatusCode: http.StatusTemporaryRedirect,
+							Header: http.Header{"Location": []string{tc.target + "://" + req.URL.Host + "/" + strconv.Itoa(hop+1)}},
+							Body:   http.NoBody, Request: req}, nil
+					}
+					return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
+				}),
+			}
+			var tokenProvider TokenProvider
+			if tc.auth {
+				tokenProvider = func(context.Context) (string, error) { return "token", nil }
+			}
+			client := NewBaseClient(tokenProvider, nil, WithHTTPClient(httpClient))
+			origin := strings.Replace(metadataTestURL(), "https://", tc.scheme+"://", 1)
+			response, err := client.Do(t.Context(), http.MethodGet, origin+"/0", nil, "")
+			if response != nil {
+				response.Body.Close()
+			}
+			switch {
+			case tc.wantErr != nil:
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("caller error was not preserved: %v", err)
+				}
+			case tc.wantBlocked:
+				var clientErr *ingestoptions.IngestClientError
+				if !errors.As(err, &clientErr) || !clientErr.IsPermanent {
+					t.Fatalf("caller policy bypassed downgrade protection: %v", err)
+				}
+			case tc.wantLimit:
+				if err == nil || !strings.Contains(err.Error(), "stopped after 10 redirects") {
+					t.Fatalf("default redirect limit was not preserved: %v", err)
+				}
+			default:
+				if err != nil || response == nil || response.StatusCode != tc.wantStatus {
+					t.Fatalf("unexpected redirect result: response=%v err=%v", response, err)
+				}
+			}
+			if calls != tc.wantCalls {
+				t.Fatalf("service requests = %d, want %d", calls, tc.wantCalls)
+			}
+			if tc.policy == nil && httpClient.CheckRedirect != nil {
+				t.Fatal("redirect guard modified the caller's HTTP client")
+			}
+		})
+	}
 }
 
 func TestBaseClientValidatesEndpointBeforeAuthentication(t *testing.T) {

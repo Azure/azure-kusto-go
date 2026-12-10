@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
 )
@@ -109,6 +110,213 @@ func TestBaseClientMetadataCancellation(t *testing.T) {
 	_, err := client.Do(ctx, http.MethodPost, metadataTestURL(), body, "")
 	if !errors.Is(err, context.Canceled) || !body.closed {
 		t.Fatalf("metadata must honor caller cancellation and close input: err=%v closed=%v", err, body.closed)
+	}
+}
+
+type blockedMetadataReader struct {
+	io.Reader
+	started chan struct{}
+	release <-chan struct{}
+	once    sync.Once
+}
+
+func (r *blockedMetadataReader) Read(p []byte) (int, error) {
+	r.once.Do(func() { close(r.started) })
+	<-r.release
+	return r.Reader.Read(p)
+}
+
+func TestBaseClientMetadataWaitCancellation(t *testing.T) {
+	for _, stage := range []string{"request", "body"} {
+		for _, cancellation := range []string{"cancel", "deadline"} {
+			t.Run(stage+"/"+cancellation, func(t *testing.T) {
+				origin := metadataTestURL()
+				defer loginEndpointCache.Delete(origin)
+				started, release := make(chan struct{}), make(chan struct{})
+				var once sync.Once
+				unblock := func() { once.Do(func() { close(release) }) }
+				defer unblock()
+				var metadataCalls, tokenCalls, ingestCalls atomic.Int32
+				metadataBody := &endpointRequestBody{Reader: strings.NewReader(
+					`{"AzureAD":{"LoginEndpoint":"https://login.microsoftonline.com"}}`)}
+				transport := endpointTransport(func(req *http.Request) (*http.Response, error) {
+					if req.URL.Path == authMetadataPath {
+						if metadataCalls.Add(1) == 1 {
+							if stage == "request" {
+								close(started)
+								<-release
+							} else {
+								metadataBody.Reader = &blockedMetadataReader{
+									Reader: metadataBody.Reader, started: started, release: release,
+								}
+							}
+							return &http.Response{StatusCode: http.StatusOK, Body: metadataBody, Request: req}, nil
+						}
+						return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: req}, nil
+					}
+					ingestCalls.Add(1)
+					return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
+				})
+				newClient := func() *BaseClient {
+					return NewBaseClient(func(context.Context) (string, error) {
+						tokenCalls.Add(1)
+						return "token", nil
+					}, nil, WithHTTPClient(&http.Client{Transport: transport}))
+				}
+				call := func(ctx context.Context, body io.Reader) <-chan error {
+					client := newClient()
+					done := make(chan error, 1)
+					go func() {
+						resp, err := client.Do(ctx, http.MethodPost, origin+"/v1/rest/ingest/db/table", body, "")
+						if resp != nil {
+							resp.Body.Close()
+						}
+						done <- err
+					}()
+					return done
+				}
+				await := func(done <-chan error) error {
+					t.Helper()
+					select {
+					case err := <-done:
+						return err
+					case <-time.After(2 * time.Second):
+						t.Fatal("metadata request did not finish")
+						return nil
+					}
+				}
+				ownerDone := call(t.Context(), nil)
+				select {
+				case <-started:
+				case <-time.After(2 * time.Second):
+					t.Fatal("owner did not begin its metadata lookup")
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				wantErr := context.Canceled
+				if cancellation == "deadline" {
+					cancel()
+					ctx, cancel = context.WithTimeout(t.Context(), 50*time.Millisecond)
+					wantErr = context.DeadlineExceeded
+				}
+				defer cancel()
+				input := &endpointRequestBody{Reader: strings.NewReader("data")}
+				waiterDone := call(ctx, input)
+				if cancellation == "cancel" {
+					cancel()
+				}
+				returned := false
+				select {
+				case err := <-waiterDone:
+					returned = true
+					var serviceErr *ingestoptions.IngestServiceError
+					if !errors.Is(err, wantErr) || !errors.As(err, &serviceErr) || serviceErr.FailureSubCode != "AUTH_METADATA_ERROR" {
+						t.Errorf("waiter did not preserve its context error: %v", err)
+					}
+					if !input.closed {
+						t.Error("canceled waiter's input was not closed")
+					}
+				case <-time.After(time.Second):
+					t.Error("waiter ignored cancellation while another metadata lookup was blocked")
+				}
+				if metadataCalls.Load() != 1 || tokenCalls.Load() != 0 || ingestCalls.Load() != 0 {
+					t.Errorf("waiter bypassed metadata validation: metadata=%d tokens=%d ingests=%d",
+						metadataCalls.Load(), tokenCalls.Load(), ingestCalls.Load())
+				}
+				select {
+				case err := <-ownerDone:
+					t.Fatalf("waiter interrupted the owner's lookup: %v", err)
+				default:
+				}
+				unblock()
+				if err := await(ownerDone); err != nil {
+					t.Fatalf("owner failed after release: %v", err)
+				}
+				if !returned {
+					await(waiterDone)
+					return
+				}
+				if err := await(call(t.Context(), nil)); err != nil {
+					t.Fatalf("later client failed to reuse cached metadata: %v", err)
+				}
+				if !metadataBody.closed || metadataCalls.Load() != 1 || tokenCalls.Load() != 2 || ingestCalls.Load() != 2 {
+					t.Errorf("successful metadata was not closed and shared: closed=%t metadata=%d tokens=%d ingests=%d",
+						metadataBody.closed, metadataCalls.Load(), tokenCalls.Load(), ingestCalls.Load())
+				}
+			})
+		}
+	}
+}
+
+func TestGetLoginEndpointAlreadyCanceled(t *testing.T) {
+	for _, cached := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cached=%t", cached), func(t *testing.T) {
+			origin := metadataTestURL()
+			defer loginEndpointCache.Delete(origin)
+			var calls int
+			client := &http.Client{Transport: endpointTransport(func(req *http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: req}, nil
+			})}
+			if cached {
+				if _, err := getLoginEndpoint(t.Context(), origin, client); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := calls
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			for range 32 {
+				if _, err := getLoginEndpoint(ctx, origin, client); !errors.Is(err, context.Canceled) {
+					t.Fatalf("already-canceled lookup must return cancellation: %v", err)
+				}
+			}
+			if calls != before {
+				t.Fatal("already-canceled lookup issued an HTTP request")
+			}
+		})
+	}
+}
+
+func TestGetLoginEndpointCanceledOwnerRetriesForWaiters(t *testing.T) {
+	origin := metadataTestURL()
+	defer loginEndpointCache.Delete(origin)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started := make(chan struct{})
+	var calls atomic.Int32
+	client := &http.Client{Transport: endpointTransport(func(req *http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		}
+		return &http.Response{StatusCode: http.StatusOK, Request: req,
+			Body: io.NopCloser(strings.NewReader(`{"AzureAD":{"LoginEndpoint":"https://login.microsoftonline.com"}}`))}, nil
+	})}
+	ownerDone := make(chan error, 1)
+	go func() {
+		_, err := getLoginEndpoint(ctx, origin, client)
+		ownerDone <- err
+	}()
+	<-started
+	waitCtx, stopWaiting := context.WithTimeout(t.Context(), 2*time.Second)
+	defer stopWaiting()
+	var waiters sync.WaitGroup
+	for range 16 {
+		waiters.Go(func() {
+			endpoint, err := getLoginEndpoint(waitCtx, origin, client)
+			if err != nil || endpoint != "https://login.microsoftonline.com" {
+				t.Errorf("waiter inherited the owner's cancellation or failed to retry: endpoint=%q err=%v", endpoint, err)
+			}
+		})
+	}
+	cancel()
+	if err := <-ownerDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("owner cancellation was not preserved: %v", err)
+	}
+	waiters.Wait()
+	if calls.Load() != 2 {
+		t.Fatalf("expected one canceled fetch and one shared retry, got %d fetches", calls.Load())
 	}
 }
 

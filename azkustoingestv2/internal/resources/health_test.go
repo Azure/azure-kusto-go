@@ -5,7 +5,9 @@ package resources
 
 import (
 	"fmt"
+	"math"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,6 +42,104 @@ func TestRankedDestinationsPreferHealthTiers(t *testing.T) {
 	// With expired history, all destinations are healthy again and rotation resumes.
 	if ranked := list.Ranked(); ranked[0] != containers[0] {
 		t.Fatal("expired failures still deprioritized a destination")
+	}
+}
+
+func TestRankedDestinationsRotateHealthyTargetsFairly(t *testing.T) {
+	for _, unhealthy := range []int{0, 1, 68} {
+		t.Run(fmt.Sprintf("unhealthy=%d", unhealthy), func(t *testing.T) {
+			health := NewDestinationHealth()
+			health.now = func() time.Time { return time.Unix(600, 0) }
+			var containers []*ExtendedContainerInfo
+			for i := range unhealthy + 2 {
+				containers = append(containers, &ExtendedContainerInfo{
+					SasURL:       fmt.Sprintf("https://account%d.blob.core.windows.net/container?sig=test", i),
+					UploadMethod: ingestoptions.UploadMethodStorage,
+				})
+				if i < unhealthy {
+					health.report(containers[i], false)
+				}
+			}
+			healthy := containers[unhealthy:]
+			list := NewContainerListWithHealth(containers, health)
+			for turn := range 2 * len(containers) {
+				ranked := list.Ranked()
+				if ranked[0] != healthy[turn%2] || ranked[1] != healthy[(turn+1)%2] {
+					t.Fatalf("turn %d did not alternate healthy destinations: first=%s second=%s",
+						turn, ranked[0].SasURL, ranked[1].SasURL)
+				}
+			}
+
+			var choices [2]atomic.Int32
+			var workers sync.WaitGroup
+			for range 12 {
+				workers.Go(func() {
+					for range 20 {
+						ranked := list.Ranked()
+						if len(ranked) != len(containers) {
+							t.Error("concurrent ranking lost a destination")
+							return
+						}
+						first := 0
+						if ranked[0] == healthy[1] {
+							first = 1
+						}
+						if ranked[0] != healthy[first] || ranked[1] != healthy[1-first] {
+							t.Error("concurrent ranking did not preserve the healthy tier")
+							return
+						}
+						choices[first].Add(1)
+					}
+				})
+			}
+			workers.Wait()
+			if choices[0].Load() != 120 || choices[1].Load() != 120 {
+				t.Fatalf("concurrent requests were not balanced: choices=%d/%d",
+					choices[0].Load(), choices[1].Load())
+			}
+
+			list.currentIndex.Store(math.MaxInt64 - 1)
+			for turn, want := range []*ExtendedContainerInfo{healthy[1], healthy[0], healthy[1], healthy[0]} {
+				if got := list.Ranked()[0]; got != want {
+					t.Fatalf("counter wrap turn %d selected %s, want %s", turn, got.SasURL, want.SasURL)
+				}
+			}
+		})
+	}
+}
+
+func TestRankedDestinationsRotateWithinEveryHealthTier(t *testing.T) {
+	health := NewDestinationHealth()
+	health.now = func() time.Time { return time.Unix(600, 0) }
+	var containers []*ExtendedContainerInfo
+	var groups [4][]*ExtendedContainerInfo
+	sizes := [...]int{3, 2, 4, 2}
+	successes := [...]int{10, 8, 5, 1}
+	for tier := len(groups) - 1; tier >= 0; tier-- {
+		for i := range sizes[tier] {
+			container := &ExtendedContainerInfo{
+				SasURL:       fmt.Sprintf("https://tier%d-account%d.blob.core.windows.net/container?sig=test", tier, i),
+				UploadMethod: ingestoptions.UploadMethodStorage,
+			}
+			containers = append(containers, container)
+			groups[tier] = append(groups[tier], container)
+			for result := range 10 {
+				health.report(container, result < successes[tier])
+			}
+		}
+	}
+	list := NewContainerListWithHealth(containers, health)
+	for turn := range 24 {
+		ranked := list.Ranked()
+		offset := 0
+		for tier, group := range groups {
+			for i := range group {
+				if ranked[offset+i] != group[(turn+i)%len(group)] {
+					t.Fatalf("turn %d did not rotate within health tier %d at index %d", turn, tier, i)
+				}
+			}
+			offset += len(group)
+		}
 	}
 }
 

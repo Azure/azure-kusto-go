@@ -44,6 +44,155 @@ func (r *blockedStreamingReader) Read(p []byte) (int, error) {
 	return copy(p, "Alice,30\n"), io.EOF
 }
 
+type streamingPipeReader struct {
+	*io.PipeReader
+	started chan struct{}
+	once    sync.Once
+	closes  atomic.Int32
+}
+
+func (r *streamingPipeReader) Read(p []byte) (int, error) {
+	r.once.Do(func() { close(r.started) })
+	return r.PipeReader.Read(p)
+}
+
+func (r *streamingPipeReader) Close() error {
+	r.closes.Add(1)
+	return r.PipeReader.Close()
+}
+
+func TestStreamingBlockedPipeShutdown(t *testing.T) {
+	for _, format := range []ingestoptions.DataFormat{ingestoptions.FormatCSV, ingestoptions.FormatParquet} {
+		for _, leaveOpen := range []bool{false, true} {
+			for _, scenario := range []string{"cancellation", "deadline", "success", "service-error", "transport-error"} {
+				t.Run(fmt.Sprintf("%s/%s/leave-open=%t", format, scenario, leaveOpen), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						ctx, cancel := context.WithCancel(t.Context())
+						if scenario == "deadline" {
+							cancel()
+							ctx, cancel = context.WithTimeout(t.Context(), time.Second)
+						}
+						defer cancel()
+						pipe, writer := io.Pipe()
+						defer pipe.Close()
+						defer writer.Close()
+						input := &streamingPipeReader{PipeReader: pipe, started: make(chan struct{})}
+						readDone := make(chan error, 1)
+						transportFailure := errors.New("transport failed")
+						client, err := NewStreamingClient("https://localhost",
+							WithHTTPClient(&http.Client{Transport: endpointCorrectionTransport(func(r *http.Request) (*http.Response, error) {
+								go func() {
+									_, err := io.Copy(io.Discard, r.Body)
+									readDone <- err
+								}()
+								<-input.started
+								if err := r.Body.Close(); err != nil {
+									return nil, err
+								}
+								switch scenario {
+								case "cancellation", "deadline":
+									<-r.Context().Done()
+									return nil, r.Context().Err()
+								case "transport-error":
+									return nil, transportFailure
+								case "service-error":
+									return &http.Response{StatusCode: http.StatusRequestEntityTooLarge, Header: make(http.Header),
+										Body:    io.NopCloser(strings.NewReader(`{"error":{"code":"RequestTooLarge","message":"too large","@permanent":true}}`)),
+										Request: r}, nil
+								default:
+									return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header),
+										Body: http.NoBody, Request: r}, nil
+								}
+							})}))
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer client.Close()
+						type outcome struct {
+							result *ingestoptions.ExtendedIngestResponse
+							err    error
+						}
+						done := make(chan outcome, 1)
+						go func() {
+							result, err := client.FromReader(ctx, input, Database("db"), Table("table"),
+								FileFormat(format), WithLeaveOpen(leaveOpen))
+							done <- outcome{result, err}
+						}()
+						<-input.started
+						switch scenario {
+						case "cancellation":
+							cancel()
+						case "deadline":
+							time.Sleep(time.Second)
+						}
+						synctest.Wait()
+						var got outcome
+						if leaveOpen {
+							if input.closes.Load() != 0 {
+								t.Error("SDK closed the caller-owned pipe")
+							}
+							select {
+							case <-done:
+								t.Fatal("returned ownership while the borrowed pipe was still being read")
+							default:
+							}
+							if _, err := writer.Write([]byte("Alice,30\n")); err != nil {
+								t.Fatalf("caller-owned pipe is no longer writable: %v", err)
+							}
+							if err := writer.Close(); err != nil {
+								t.Fatal(err)
+							}
+							got = <-done
+							var p [1]byte
+							if _, err := pipe.Read(p[:]); err != io.EOF {
+								t.Fatalf("caller-owned pipe was closed instead of remaining usable: %v", err)
+							}
+						} else {
+							select {
+							case got = <-done:
+							default:
+								t.Error("SDK-owned pipe was not closed to unblock the active read")
+								// Release the old implementation so the regression fails without leaking a goroutine.
+								pipe.Close()
+								got = <-done
+							}
+							if input.closes.Load() != 1 {
+								t.Errorf("owned pipe closes=%d, want 1", input.closes.Load())
+							}
+						}
+						if err := <-readDone; !errors.Is(err, io.ErrClosedPipe) {
+							t.Fatalf("active HTTP read did not stop cleanly: %v", err)
+						}
+						switch scenario {
+						case "cancellation":
+							if got.result != nil || !errors.Is(got.err, context.Canceled) {
+								t.Fatalf("cancellation was not preserved: result=%v err=%v", got.result, got.err)
+							}
+						case "deadline":
+							if got.result != nil || !errors.Is(got.err, context.DeadlineExceeded) {
+								t.Fatalf("deadline was not preserved: result=%v err=%v", got.result, got.err)
+							}
+						case "transport-error":
+							if got.result != nil || !errors.Is(got.err, transportFailure) {
+								t.Fatalf("transport error was not preserved: result=%v err=%v", got.result, got.err)
+							}
+						case "service-error":
+							var serviceErr *ingestoptions.IngestRequestError
+							if got.result != nil || !errors.As(got.err, &serviceErr) || serviceErr.HTTPStatusCode != http.StatusRequestEntityTooLarge {
+								t.Fatalf("service error was not preserved: result=%v err=%v", got.result, got.err)
+							}
+						case "success":
+							if got.result == nil || got.err != nil {
+								t.Fatalf("early success was not preserved: result=%v err=%v", got.result, got.err)
+							}
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
 func TestStreamingWaitsForActiveHTTPRead(t *testing.T) {
 	for _, format := range []ingestoptions.DataFormat{ingestoptions.FormatCSV, ingestoptions.FormatParquet} {
 		for _, leaveOpen := range []bool{false, true} {
@@ -109,8 +258,12 @@ func TestStreamingWaitsForActiveHTTPRead(t *testing.T) {
 							t.Fatal("ingestion returned while HTTP was still reading the source")
 						default:
 						}
-						if stream.closes.Load() != 0 {
-							t.Fatal("source closed while HTTP was still reading")
+						var wantCloses int32
+						if !leaveOpen {
+							wantCloses = 1
+						}
+						if stream.closes.Load() != wantCloses {
+							t.Fatalf("source closes before waiting=%d, want %d", stream.closes.Load(), wantCloses)
 						}
 						unblock()
 						got := <-done
@@ -133,10 +286,6 @@ func TestStreamingWaitsForActiveHTTPRead(t *testing.T) {
 							if got.result != nil || !errors.Is(got.err, context.Canceled) {
 								t.Fatalf("cancellation was not preserved: %v", got.err)
 							}
-						}
-						var wantCloses int32
-						if !leaveOpen {
-							wantCloses = 1
 						}
 						if stream.closes.Load() != wantCloses {
 							t.Fatalf("source closes=%d, want %d", stream.closes.Load(), wantCloses)

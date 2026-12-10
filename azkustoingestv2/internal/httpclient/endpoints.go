@@ -21,6 +21,7 @@ const authMetadataPath = "/v1/rest/auth/metadata"
 
 type cachedLoginEndpoint struct {
 	mu       sync.Mutex
+	inflight chan struct{}
 	ready    bool
 	endpoint string
 }
@@ -59,17 +60,47 @@ func (c *BaseClient) validateEndpoint(ctx context.Context, endpoint *url.URL) er
 func getLoginEndpoint(ctx context.Context, origin string, client *http.Client) (string, error) {
 	value, _ := loginEndpointCache.LoadOrStore(origin, &cachedLoginEndpoint{})
 	cached := value.(*cachedLoginEndpoint)
-	cached.mu.Lock()
-	defer cached.mu.Unlock()
-	if cached.ready {
-		return cached.endpoint, nil
-	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		cached.mu.Lock()
+		if cached.ready {
+			endpoint := cached.endpoint
+			cached.mu.Unlock()
+			return endpoint, nil
+		}
+		if cached.inflight != nil {
+			inflight := cached.inflight
+			cached.mu.Unlock()
+			select {
+			case <-inflight:
+				continue
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		cached.inflight = make(chan struct{})
+		cached.mu.Unlock()
 
+		endpoint, err := fetchLoginEndpoint(ctx, origin, client)
+		cached.mu.Lock()
+		if err == nil {
+			cached.endpoint, cached.ready = endpoint, true
+		}
+		close(cached.inflight)
+		cached.inflight = nil
+		cached.mu.Unlock()
+		return endpoint, err
+	}
+}
+
+func fetchLoginEndpoint(ctx context.Context, origin string, client *http.Client) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+authMetadataPath, nil)
 	if err != nil {
 		return "", err
 	}
-	resp, err := client.Do(req)
+	resp, err := doWithRedirectProtection(client, req)
 	if err != nil {
 		return "", err
 	}
@@ -93,6 +124,5 @@ func getLoginEndpoint(ctx context.Context, origin string, client *http.Client) (
 		}
 		loginEndpoint = metadata.AzureAD.LoginEndpoint
 	}
-	cached.endpoint, cached.ready = loginEndpoint, true
 	return loginEndpoint, nil
 }

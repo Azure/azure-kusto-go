@@ -5,6 +5,7 @@ package resources
 
 import (
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -98,7 +99,7 @@ func (s *destinationStats) tier(period int64) int {
 	return 3
 }
 
-func (h *DestinationHealth) rank(containers []*ExtendedContainerInfo) {
+func (h *DestinationHealth) rank(containers []*ExtendedContainerInfo, turn int64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	period := h.now().UnixNano() / int64(healthBucketDuration)
@@ -123,4 +124,21 @@ func (h *DestinationHealth) rank(containers []*ExtendedContainerInfo) {
 	sort.SliceStable(containers, func(i, j int) bool {
 		return tiers[containers[i]] < tiers[containers[j]]
 	})
+	for start := 0; start < len(containers); {
+		end := start + 1
+		for end < len(containers) && tiers[containers[end]] == tiers[containers[start]] {
+			end++
+		}
+		group := containers[start:end]
+		offset := int(turn % int64(len(group)))
+		if offset < 0 {
+			offset += len(group)
+		}
+		if offset != 0 {
+			slices.Reverse(group[:offset])
+			slices.Reverse(group[offset:])
+			slices.Reverse(group)
+		}
+		start = end
+	}
 }
