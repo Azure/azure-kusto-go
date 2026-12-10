@@ -8,7 +8,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 
 	"github.com/google/uuid"
@@ -21,7 +20,7 @@ import (
 //
 // Streaming ingestion provides low-latency data ingestion but does not support
 // operation tracking. GetOperationSummary and GetOperationDetails return empty results.
-// Queued-only options FlushImmediately, Tags, IfNotExists, IgnoreFirstRecord,
+// Queued-only options FlushImmediately, Tags, DropByTags, IfNotExists, IgnoreFirstRecord,
 // and EnableTracking are rejected.
 type StreamingIngestClient struct {
 	defaults  ingestionDefaults
@@ -58,6 +57,8 @@ func validateStreamingProperties(props *ingestoptions.IngestRequestProperties) e
 		unsupported = "FlushImmediately"
 	case props.Tags != nil:
 		unsupported = "Tags"
+	case props.DropByTags != nil:
+		unsupported = "DropByTags"
 	case props.IfNotExists != nil:
 		unsupported = "IfNotExists"
 	case props.IgnoreFirstRecord:
@@ -90,7 +91,7 @@ func (c *StreamingIngestClient) ingest(ctx context.Context, database, table stri
 	switch s := source.(type) {
 	case *ingestoptions.BlobSource:
 		c.logger.Info("streaming ingestion from BlobSource",
-			"blobPath", s.BlobPath(),
+			"sourceId", s.SourceID(),
 			"database", database,
 			"table", table,
 		)
@@ -107,7 +108,7 @@ func (c *StreamingIngestClient) ingest(ctx context.Context, database, table stri
 
 	case ingestoptions.LocalSource:
 		c.logger.Info("streaming ingestion from local source",
-			"name", s.Name(),
+			"sourceId", s.SourceID(),
 			"database", database,
 			"table", table,
 		)
@@ -115,7 +116,7 @@ func (c *StreamingIngestClient) ingest(ctx context.Context, database, table stri
 		if err != nil {
 			return nil, err
 		}
-		defer data.Close()
+		defer data.closeAndWait()
 		_, err = c.apiClient.PostStreamingIngest(
 			ctx, database, table,
 			data, "application/octet-stream",
@@ -140,7 +141,7 @@ func (c *StreamingIngestClient) ingest(ctx context.Context, database, table stri
 }
 
 // prepareSourceStream borrows local data and compresses it incrementally when eligible.
-func (c *StreamingIngestClient) prepareSourceStream(source ingestoptions.LocalSource, format ingestoptions.DataFormat) (io.ReadCloser, ingestoptions.CompressionType, error) {
+func (c *StreamingIngestClient) prepareSourceStream(source ingestoptions.LocalSource, format ingestoptions.DataFormat) (streamingRequestBody, ingestoptions.CompressionType, error) {
 	compression := source.CompressionType()
 	stream, err := source.Data()
 	if err != nil {

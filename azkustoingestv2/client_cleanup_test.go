@@ -12,7 +12,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,6 +23,7 @@ import (
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/config"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/policy"
+	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/testutil"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/upload"
 )
 
@@ -32,7 +32,7 @@ func TestStreamingSourceOwnership(t *testing.T) {
 		for _, kind := range []string{"file", "stream", "leave-open-stream"} {
 			t.Run(fmt.Sprintf("%s/fail=%t", kind, fail), func(t *testing.T) {
 				payload := []byte("name,age\nAlice,30\n")
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				server := testutil.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					reader, err := gzip.NewReader(r.Body)
 					if err != nil {
 						t.Error(err)
@@ -153,7 +153,7 @@ func TestManagedStreamingSourceOwnership(t *testing.T) {
 					if r.Method != http.MethodGet && input.closes.Load() != 0 {
 						t.Errorf("reader closed before %s %s completed", r.Method, r.URL.Path)
 					}
-					return http.DefaultTransport.RoundTrip(r)
+					return cluster.dm.Client().Transport.RoundTrip(r)
 				})}
 				client := cluster.newClient(true, WithHTTPClient(httpClient)).(*ManagedStreamingIngestClient)
 				client.policy = policy.NewDefaultManagedStreamingPolicy(
@@ -284,7 +284,7 @@ func TestQueuedSourceOwnership(t *testing.T) {
 					if input.closes.Load() != wantCloses {
 						t.Fatalf("stream closes=%d, want %d", input.closes.Load(), wantCloses)
 					}
-					if scenario == "close-failure" && !leaveOpen && !strings.Contains(logs.String(), input.closeErr.Error()) {
+					if scenario == "close-failure" && !leaveOpen && !strings.Contains(logs.String(), "failed to close ingestion source") {
 						t.Fatal("source close failure was not logged")
 					}
 					if err := source.Close(); err != nil {
@@ -320,7 +320,7 @@ func newOwnershipHTTPClient(cluster *mockIngestServices, scenario string, cancel
 				Request:    r,
 			}, nil
 		}
-		return http.DefaultTransport.RoundTrip(r)
+		return cluster.dm.Client().Transport.RoundTrip(r)
 	})}
 }
 

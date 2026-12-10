@@ -5,6 +5,7 @@ package azkustoingestv2
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -19,7 +20,33 @@ import (
 type endpointCorrectionTransport func(*http.Request) (*http.Response, error)
 
 func (f endpointCorrectionTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path == "/v1/rest/auth/metadata" {
+		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "" {
+			return nil, errors.New("metadata must be requested with an unauthenticated GET")
+		}
+		return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
+	}
 	return f(r)
+}
+
+type cloudMetadataTransport struct {
+	login string
+	next  http.RoundTripper
+}
+
+func (c cloudMetadataTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path != "/v1/rest/auth/metadata" {
+		return c.next.RoundTrip(r)
+	}
+	if r.Method != http.MethodGet || r.Header.Get("Authorization") != "" {
+		return nil, errors.New("metadata must be requested with an unauthenticated GET")
+	}
+	body, err := json.Marshal(map[string]any{"AzureAD": map[string]string{"LoginEndpoint": c.login}})
+	if err != nil {
+		return nil, err
+	}
+	return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header),
+		Body: io.NopCloser(strings.NewReader(string(body))), Request: r}, nil
 }
 
 func TestConfigurationFactoryCorrectEndpointRequests(t *testing.T) {
@@ -28,13 +55,16 @@ func TestConfigurationFactoryCorrectEndpointRequests(t *testing.T) {
 		endpoint string
 		opts     []ClientOption
 		wantHost string
+		login    string
 	}{
-		{"engine", "https://cluster.kusto.windows.net", nil, "ingest-cluster.kusto.windows.net"},
-		{"dm", "https://ingest-cluster.kusto.windows.net", nil, "ingest-cluster.kusto.windows.net"},
-		{"fabric-engine", "https://cluster.z7.kusto.fabric.microsoft.com", nil, "ingest-cluster.z7.kusto.fabric.microsoft.com"},
-		{"fabric-dm", "https://ingest-cluster.z7.kusto.fabric.microsoft.com", nil, "ingest-cluster.z7.kusto.fabric.microsoft.com"},
-		{"opt-out", "https://cluster.kusto.windows.net", []ClientOption{WithoutEndpointCorrection()}, "cluster.kusto.windows.net"},
-		{"override", "https://cluster.kusto.windows.net", []ClientOption{WithDMURL("https://override.kusto.windows.net")}, "ingest-override.kusto.windows.net"},
+		{"engine", "https://cluster.kusto.windows.net", nil, "ingest-cluster.kusto.windows.net", ""},
+		{"dm", "https://ingest-cluster.kusto.windows.net", nil, "ingest-cluster.kusto.windows.net", ""},
+		{"fabric-engine", "https://cluster.z7.kusto.fabric.microsoft.com", nil, "ingest-cluster.z7.kusto.fabric.microsoft.com", ""},
+		{"fabric-dm", "https://ingest-cluster.z7.kusto.fabric.microsoft.com", nil, "ingest-cluster.z7.kusto.fabric.microsoft.com", ""},
+		{"opt-out", "https://cluster.kusto.windows.net", []ClientOption{WithoutEndpointCorrection()}, "cluster.kusto.windows.net", ""},
+		{"override", "https://cluster.kusto.windows.net", []ClientOption{WithDMURL("https://override.kusto.windows.net")}, "ingest-override.kusto.windows.net", ""},
+		{"government-cloud", "https://cluster.kusto.usgovcloudapi.net",
+			nil, "ingest-cluster.kusto.usgovcloudapi.net", "https://login.microsoftonline.us"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var requests atomic.Int32
@@ -51,7 +81,14 @@ func TestConfigurationFactoryCorrectEndpointRequests(t *testing.T) {
 					Request:    r,
 				}, nil
 			})
-			opts := append([]ClientOption{WithHTTPClient(&http.Client{Transport: transport})}, tc.opts...)
+			var roundTripper http.RoundTripper = transport
+			if tc.login != "" {
+				roundTripper = cloudMetadataTransport{login: tc.login, next: transport}
+			}
+			opts := append([]ClientOption{
+				WithHTTPClient(&http.Client{Transport: roundTripper}),
+				WithTokenProvider(func(context.Context) (string, error) { return "token", nil }),
+			}, tc.opts...)
 			client, err := NewConfigurationClient(tc.endpoint, opts...)
 			if err != nil {
 				t.Fatal(err)
@@ -91,28 +128,34 @@ func TestFactoriesCorrectEndpointRequests(t *testing.T) {
 			opts       []ClientOption
 			wantDM     string
 			wantEngine string
+			login      string
 		}{
-			{"correct-roles", engine, dm, nil, dm, engine},
+			{"correct-roles", engine, dm, nil, dm, engine, ""},
 			{"fabric", "https://cluster.z7.kusto.fabric.microsoft.com", "https://ingest-cluster.z7.kusto.fabric.microsoft.com",
-				nil, "https://ingest-cluster.z7.kusto.fabric.microsoft.com", "https://cluster.z7.kusto.fabric.microsoft.com"},
-			{"already-correct", dm, engine, nil, dm, engine},
-			{"shared-cluster-url", engine, engine, nil, dm, engine},
+				nil, "https://ingest-cluster.z7.kusto.fabric.microsoft.com", "https://cluster.z7.kusto.fabric.microsoft.com", ""},
+			{"already-correct", dm, engine, nil, dm, engine, ""},
+			{"government-cloud", "https://ingest-cluster.kusto.usgovcloudapi.net", "https://cluster.kusto.usgovcloudapi.net",
+				nil, "https://ingest-cluster.kusto.usgovcloudapi.net", "https://cluster.kusto.usgovcloudapi.net", "https://login.microsoftonline.us"},
+			{"shared-cluster-url", engine, engine, nil, dm, engine, ""},
 			{"option-overrides", dm, engine, []ClientOption{
 				WithDMURL("https://override.kusto.windows.net"),
 				WithEngineURL("https://ingest-override.kusto.windows.net"),
-			}, "https://ingest-override.kusto.windows.net", "https://override.kusto.windows.net"},
-			{"opt-out", engine, dm, []ClientOption{WithoutEndpointCorrection()}, engine, dm},
+			}, "https://ingest-override.kusto.windows.net", "https://override.kusto.windows.net", ""},
+			{"opt-out", engine, dm, []ClientOption{WithoutEndpointCorrection()}, engine, dm, ""},
 			{"trust-bypass-keeps-correction", "https://custom.example", "https://ingest-custom.example",
-				[]ClientOption{WithSkipSecurityChecks(true)}, "https://ingest-custom.example", "https://custom.example"},
+				[]ClientOption{WithSkipSecurityChecks(true)}, "https://ingest-custom.example", "https://custom.example", ""},
 			{"opt-out-overrides", dm, engine, []ClientOption{
 				WithoutEndpointCorrection(),
 				WithDMURL("https://override.kusto.windows.net"),
 				WithEngineURL("https://ingest-override.kusto.windows.net"),
-			}, "https://override.kusto.windows.net", "https://ingest-override.kusto.windows.net"},
+			}, "https://override.kusto.windows.net", "https://ingest-override.kusto.windows.net", ""},
 		} {
 			t.Run(factory.name+"/"+tc.name, func(t *testing.T) {
 				var queued, streamed atomic.Bool
 				transport := endpointCorrectionTransport(func(r *http.Request) (*http.Response, error) {
+					if r.Header.Get("Authorization") != "Bearer token" {
+						t.Error("service request lost authentication")
+					}
 					if r.Body != nil {
 						defer r.Body.Close()
 					}
@@ -146,8 +189,13 @@ func TestFactoriesCorrectEndpointRequests(t *testing.T) {
 						Request:    r,
 					}, nil
 				})
+				var roundTripper http.RoundTripper = transport
+				if tc.login != "" {
+					roundTripper = cloudMetadataTransport{login: tc.login, next: transport}
+				}
 				opts := append([]ClientOption{
-					WithHTTPClient(&http.Client{Transport: transport}),
+					WithHTTPClient(&http.Client{Transport: roundTripper}),
+					WithTokenProvider(func(context.Context) (string, error) { return "token", nil }),
 					withManagedStreamingPolicy(policy.NewDefaultManagedStreamingPolicy(
 						policy.WithPolicyRetryPolicy(ingestoptions.NewSimpleRetryPolicy(0, 1)),
 					)),
@@ -173,10 +221,25 @@ func TestFactoriesCorrectEndpointRequests(t *testing.T) {
 }
 
 func TestEndpointCorrectionOptOutStillValidatesTrust(t *testing.T) {
-	client, err := NewQueuedClient("https://custom.example", WithoutEndpointCorrection())
-	if err == nil {
-		_ = client.Close()
-		t.Fatal("expected an untrusted endpoint to be rejected")
+	var tokens, requests atomic.Int32
+	client, err := NewQueuedClient("https://opt-out-untrusted.example", WithoutEndpointCorrection(),
+		WithTokenProvider(func(context.Context) (string, error) {
+			tokens.Add(1)
+			return "token", nil
+		}),
+		WithHTTPClient(&http.Client{Transport: endpointCorrectionTransport(func(r *http.Request) (*http.Response, error) {
+			requests.Add(1)
+			return nil, errors.New("untrusted endpoint received service traffic")
+		})}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if _, err := client.FromFile(t.Context(), "https://storage.example/data.csv", Database("db"), Table("table")); err == nil {
+		t.Fatal("expected an untrusted endpoint to be rejected at request time")
+	}
+	if tokens.Load() != 0 || requests.Load() != 0 {
+		t.Fatal("untrusted endpoint acquired a token or received service traffic")
 	}
 }
 
@@ -200,25 +263,78 @@ func TestFactoriesValidateEndpoints(t *testing.T) {
 			endpoint string
 			skip     bool
 			wantErr  bool
+			login    string
+			auth     bool
+			invalid  bool
 		}{
-			{"trusted", "https://cluster.kusto.windows.net", false, false},
-			{"local", "http://127.0.0.1:8080", false, false},
-			{"untrusted", "https://custom.example", false, true},
-			{"explicit-bypass", "https://custom.example", true, false},
+			{"trusted", "https://cluster.kusto.windows.net", false, false, "", true, false},
+			{"local-no-auth", "http://127.0.0.1:8080", false, false, "", false, false},
+			{"trusted-http-no-auth", "http://cluster.kusto.windows.net", false, false, "", false, false},
+			{"local-http-auth", "http://localhost", false, true, "", true, true},
+			{"local-http-auth-bypass", "http://localhost", true, true, "", true, true},
+			{"loopback-http-auth", "http://127.0.0.1:8080", false, true, "", true, true},
+			{"trusted-http", "http://cluster.kusto.windows.net", false, true, "", true, true},
+			{"trusted-http-bypass", "http://cluster.kusto.windows.net", true, true, "", true, true},
+			{"non-loopback-ip", "https://192.0.2.1", false, true, "", true, false},
+			{"untrusted", "https://custom.example", false, true, "", true, false},
+			{"explicit-bypass", "https://custom.example", true, false, "", true, false},
+			{"government-in-public-cloud", "https://cluster.kusto.usgovcloudapi.net", false, true, "", true, false},
+			{"government-cloud", "https://cluster.kusto.usgovcloudapi.net", false, false, "https://login.microsoftonline.us", true, false},
+			{"public-in-government-cloud", "https://cluster.kusto.windows.net", false, true, "https://login.microsoftonline.us", true, false},
+			{"unknown-cloud", "https://cluster.kusto.windows.net", false, true, "https://unknown.example", true, false},
+			{"malformed", "not-a-url", false, true, "", true, true},
+			{"malformed-bypass", "not-a-url", true, true, "", true, true},
+			{"userinfo", "https://user@cluster.kusto.windows.net", false, true, "", true, true},
+			{"unsupported-scheme", "ftp://cluster.kusto.windows.net", false, true, "", true, true},
 		} {
 			t.Run(factory.name+"/"+tc.name, func(t *testing.T) {
-				client, err := factory.new(tc.endpoint, WithSkipSecurityChecks(tc.skip))
+				var tokens, requests atomic.Int32
+				transport := endpointCorrectionTransport(func(r *http.Request) (*http.Response, error) {
+					requests.Add(1)
+					if tc.auth && r.Header.Get("Authorization") != "Bearer token" {
+						t.Error("service request lost authentication")
+					}
+					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Request: r,
+						Body: io.NopCloser(strings.NewReader(`{"ingestionSettings":{"maxBlobsPerBatch":70},"ingestionOperationId":"operation"}`))}, nil
+				})
+				var roundTripper http.RoundTripper = transport
+				if tc.login != "" {
+					roundTripper = cloudMetadataTransport{login: tc.login, next: transport}
+				}
+				opts := []ClientOption{WithSkipSecurityChecks(tc.skip), WithHTTPClient(&http.Client{Transport: roundTripper})}
+				if tc.auth {
+					opts = append(opts, WithTokenProvider(func(context.Context) (string, error) {
+						tokens.Add(1)
+						return "token", nil
+					}))
+				}
+				// Metadata is cached by origin, so each cloud scenario uses its own host.
+				endpoint := strings.ReplaceAll(tc.endpoint, "cluster.", factory.name+"-"+tc.name+".")
+				endpoint = strings.ReplaceAll(endpoint, "custom.example", factory.name+"-"+tc.name+".example")
+				client, err := factory.new(endpoint, opts...)
+				if (err != nil) != tc.invalid {
+					t.Fatalf("unexpected constructor error: %v", err)
+				}
 				if err == nil {
 					t.Cleanup(func() { _ = client.Close() })
+					if tokens.Load() != 0 || requests.Load() != 0 {
+						t.Fatal("constructor performed authentication or service traffic")
+					}
+					_, err = client.FromFile(t.Context(), "https://storage.example/data.csv", Database("db"), Table("table"))
 				}
 				if (err != nil) != tc.wantErr {
-					t.Fatalf("unexpected constructor error: %v", err)
+					t.Fatalf("unexpected validation error: %v", err)
 				}
 				if tc.wantErr {
 					var clientErr *ingestoptions.IngestClientError
 					if !errors.As(err, &clientErr) || !clientErr.IsPermanent {
 						t.Fatalf("expected permanent client error, got %v", err)
 					}
+					if tokens.Load() != 0 || requests.Load() != 0 {
+						t.Fatal("validation failure acquired a token or sent service traffic")
+					}
+				} else if requests.Load() == 0 || tc.auth && tokens.Load() == 0 {
+					t.Fatal("valid endpoint did not receive an authenticated service request")
 				}
 			})
 		}
@@ -232,16 +348,24 @@ func TestManagedFactoryValidatesBothEndpoints(t *testing.T) {
 		engine string
 		opts   []ClientOption
 	}{
-		{"dm", "https://custom.example", "https://cluster.kusto.windows.net", nil},
-		{"engine", "https://ingest-cluster.kusto.windows.net", "https://custom.example", nil},
+		{"dm", "http://localhost", "https://cluster.kusto.windows.net", nil},
+		{"engine", "https://ingest-cluster.kusto.windows.net", "http://127.0.0.1:8080", nil},
 		{"override", "https://ingest-cluster.kusto.windows.net", "https://cluster.kusto.windows.net",
-			[]ClientOption{WithEngineURL("https://custom.example")}},
+			[]ClientOption{WithEngineURL("http://localhost")}},
+		{"dm-bypass", "http://localhost", "https://cluster.kusto.windows.net",
+			[]ClientOption{WithSkipSecurityChecks(true)}},
+		{"engine-bypass", "https://ingest-cluster.kusto.windows.net", "http://localhost",
+			[]ClientOption{WithSkipSecurityChecks(true)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			client, err := NewManagedStreamingClient(tc.dm, tc.engine, tc.opts...)
+			opts := append([]ClientOption{WithTokenProvider(func(context.Context) (string, error) {
+				t.Fatal("constructor must not acquire tokens")
+				return "", nil
+			})}, tc.opts...)
+			client, err := NewManagedStreamingClient(tc.dm, tc.engine, opts...)
 			if err == nil {
 				_ = client.Close()
-				t.Fatal("expected untrusted endpoint to be rejected")
+				t.Fatal("expected authenticated HTTP endpoint to be rejected")
 			}
 		})
 	}

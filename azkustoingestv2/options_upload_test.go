@@ -24,6 +24,7 @@ import (
 
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/policy"
+	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/testutil"
 )
 
 type oneLakeCredential struct{}
@@ -87,7 +88,7 @@ func TestClientUploadsToOneLakeBeforeQueuedIngestion(t *testing.T) {
 			t.Cleanup(func() { _ = source.Close() })
 
 			var server *httptest.Server
-			server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server = testutil.NewTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
 				defer mu.Unlock()
 				if strings.HasPrefix(r.URL.Path, "/v1/") {

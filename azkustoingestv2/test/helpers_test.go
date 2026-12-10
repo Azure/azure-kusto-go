@@ -16,6 +16,7 @@ import (
 	"github.com/Azure/azure-kusto-go/azkustoingestv2"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/config"
+	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/testutil"
 )
 
 // Exercise the public file/reader entry points while preserving existing source fixtures.
@@ -99,7 +100,7 @@ func mustBlobSource(t *testing.T, blobPath string, format ingestoptions.DataForm
 
 func newQueuedTestServer(t *testing.T, handler http.HandlerFunc) *httptest.Server {
 	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return testutil.NewTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/v1/rest/ingestion/configuration" {
 			w.Header().Set("Content-Type", "application/json")
 			if err := json.NewEncoder(w).Encode(&config.ConfigurationResponse{
@@ -115,9 +116,10 @@ func newQueuedTestServer(t *testing.T, handler http.HandlerFunc) *httptest.Serve
 	}))
 }
 
-func newTestQueuedClient(t *testing.T, dmURL, token string) *azkustoingestv2.QueuedIngestClient {
+func newTestQueuedClient(t *testing.T, server *httptest.Server, token string) *azkustoingestv2.QueuedIngestClient {
 	t.Helper()
-	client, err := azkustoingestv2.NewQueuedClient(dmURL,
+	client, err := azkustoingestv2.NewQueuedClient(server.URL,
+		azkustoingestv2.WithHTTPClient(server.Client()),
 		azkustoingestv2.WithTokenProvider(func(context.Context) (string, error) { return token, nil }),
 		azkustoingestv2.WithClientDetails(ingestoptions.NewClientDetails("test-app", "test-user", "1.0.0")),
 	)

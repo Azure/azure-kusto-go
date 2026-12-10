@@ -118,10 +118,19 @@ func (s *BlobSource) Close() error                     { return nil }
 // BlobPath returns the blob storage path.
 func (s *BlobSource) BlobPath() string { return s.blobPath }
 
-// PathForTracing returns the blob path without SAS token for tracing.
+// PathForTracing returns the blob path without URL credentials for tracing.
 func (s *BlobSource) PathForTracing() string {
-	parts := strings.SplitN(s.blobPath, "?", 2)
-	return parts[0]
+	u, err := url.Parse(s.blobPath)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
+		return "[redacted URL]"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	u.Path, _, _ = strings.Cut(u.Path, ";")
+	return u.String()
 }
 
 // Size returns the exact blob size if known, or zero.

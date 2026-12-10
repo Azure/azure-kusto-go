@@ -41,11 +41,11 @@ func newInputValidationClient(t *testing.T, mode string, calls *atomic.Int32) so
 	var err error
 	switch mode {
 	case "queued":
-		client, err = NewQueuedClient("http://localhost", options...)
+		client, err = NewQueuedClient("https://localhost", options...)
 	case "streaming":
-		client, err = NewStreamingClient("http://localhost", options...)
+		client, err = NewStreamingClient("https://localhost", options...)
 	case "managed":
-		client, err = NewManagedStreamingClient("http://localhost", "http://localhost", options...)
+		client, err = NewManagedStreamingClient("https://localhost", "https://localhost", options...)
 	default:
 		t.Fatalf("unknown client mode %q", mode)
 	}
@@ -217,6 +217,16 @@ func TestStreamingRejectsQueuedOnlyOptions(t *testing.T) {
 		{name: "Tags", option: Tags([]string{"tag"}), props: ingestoptions.IngestRequestProperties{Tags: []string{"tag"}}},
 		{name: "Tags-empty", option: Tags([]string{}), props: ingestoptions.IngestRequestProperties{Tags: []string{}}},
 		{name: "Tags-nil", option: Tags(nil)},
+		{
+			name:   "DropByTags",
+			option: RequestProperties(&ingestoptions.IngestRequestProperties{DropByTags: []string{"tag"}}),
+			props:  ingestoptions.IngestRequestProperties{DropByTags: []string{"tag"}},
+		},
+		{
+			name:   "DropByTags-empty",
+			option: RequestProperties(&ingestoptions.IngestRequestProperties{DropByTags: []string{}}),
+			props:  ingestoptions.IngestRequestProperties{DropByTags: []string{}},
+		},
 		{name: "IfNotExists", option: IfNotExists(`["tag"]`), props: ingestoptions.IngestRequestProperties{IfNotExists: []string{"tag"}}},
 		{name: "IfNotExists-empty", option: IfNotExists(`[]`), props: ingestoptions.IngestRequestProperties{IfNotExists: []string{}}},
 		{name: "IgnoreFirstRecord", option: IgnoreFirstRecord(), props: ingestoptions.IngestRequestProperties{IgnoreFirstRecord: true}},

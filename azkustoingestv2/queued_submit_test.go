@@ -289,7 +289,7 @@ func TestQueuedSubmitRetriesDoNotRepeatUploads(t *testing.T) {
 				var submits [][]byte
 				var uploadRequests atomic.Int32
 				var firstSubmitUploads int32
-				baseTransport := http.DefaultTransport.(*http.Transport).Clone()
+				baseTransport := services.dm.Client().Transport.(*http.Transport).Clone()
 				t.Cleanup(baseTransport.CloseIdleConnections)
 				transport := endpointCorrectionTransport(func(r *http.Request) (*http.Response, error) {
 					if strings.HasPrefix(r.URL.String(), services.storage.URL) {

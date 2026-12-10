@@ -9,16 +9,16 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 
 	v2 "github.com/Azure/azure-kusto-go/azkustoingestv2"
+	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/testutil"
 )
 
 func TestConfigurationClientFreshDetails(t *testing.T) {
 	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := testutil.NewTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		method := "Rest"
 		if requests.Add(1) > 1 {
 			method = "Queued"
@@ -83,7 +83,7 @@ func TestConfigurationClientFreshDetails(t *testing.T) {
 func TestConfigurationClientErrorAndCancellation(t *testing.T) {
 	for _, status := range []int{http.StatusForbidden, http.StatusNotFound, http.StatusOK} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			server := testutil.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(status)
 				_, _ = io.WriteString(w, "invalid configuration")
 			}))
@@ -105,18 +105,56 @@ func TestConfigurationClientErrorAndCancellation(t *testing.T) {
 }
 
 func TestConfigurationClientRejectsUntrustedEndpoint(t *testing.T) {
-	for _, endpoint := range []string{"", "https://untrusted.example", "not-a-url"} {
+	for _, endpoint := range []string{"", "not-a-url"} {
 		for _, opts := range [][]v2.ClientOption{nil, {v2.WithoutEndpointCorrection()}} {
 			if client, err := v2.NewConfigurationClient(endpoint, opts...); err == nil || client != nil {
 				t.Fatalf("invalid endpoint %q returned success: client=%v err=%v", endpoint, client, err)
 			}
 		}
 	}
+	for _, correct := range []bool{false, true} {
+		var tokens, requests atomic.Int32
+		opts := []v2.ClientOption{
+			v2.WithHTTPClient(&http.Client{Transport: configurationEndpointTransport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/v1/rest/auth/metadata" {
+					if r.Method != http.MethodGet || r.Header.Get("Authorization") != "" {
+						t.Error("metadata request must be an unauthenticated GET")
+					}
+					return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
+				}
+				requests.Add(1)
+				return nil, errors.New("untrusted endpoint received service traffic")
+			})}),
+			v2.WithTokenProvider(func(context.Context) (string, error) {
+				tokens.Add(1)
+				return "token", nil
+			}),
+		}
+		if !correct {
+			opts = append(opts, v2.WithoutEndpointCorrection())
+		}
+		client, err := v2.NewConfigurationClient("https://configuration-untrusted.example", opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if response, err := client.GetConfigurationDetails(t.Context()); err == nil || response != nil {
+			t.Fatalf("untrusted endpoint returned success: response=%v err=%v", response, err)
+		}
+		if tokens.Load() != 0 || requests.Load() != 0 {
+			t.Fatal("untrusted endpoint acquired a token or received service traffic")
+		}
+	}
+}
+
+type configurationEndpointTransport func(*http.Request) (*http.Response, error)
+
+func (f configurationEndpointTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }
 
 func TestConfigurationClientTokenFailureAndRecovery(t *testing.T) {
 	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := testutil.NewTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
 		if r.Header.Get("Authorization") != "Bearer test-token" {
 			t.Error("configuration request was not authenticated")
@@ -127,6 +165,7 @@ func TestConfigurationClientTokenFailureAndRecovery(t *testing.T) {
 	tokenErr := errors.New("token unavailable")
 	var available atomic.Bool
 	client, err := v2.NewConfigurationClient(server.URL,
+		v2.WithHTTPClient(server.Client()),
 		v2.WithTokenProvider(func(context.Context) (string, error) {
 			if !available.Load() {
 				return "", tokenErr

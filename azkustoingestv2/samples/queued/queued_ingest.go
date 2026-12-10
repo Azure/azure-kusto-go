@@ -11,7 +11,10 @@
 //	export KUSTO_TABLE="mytable"
 //	export KUSTO_TOKEN="eyJ0eX..."
 //	export BLOB_URL="https://storage.blob.core.windows.net/container/data.json?sas=..."
+//	export BLOB_URL_2="https://storage.blob.core.windows.net/container/other-data.json?sas=..."
 //	go run queued_ingest.go
+//
+// BLOB_URL and BLOB_URL_2 must identify different blobs, not just different queries.
 package main
 
 import (
@@ -31,6 +34,7 @@ func main() {
 	table := mustEnv("KUSTO_TABLE")
 	token := mustEnv("KUSTO_TOKEN")
 	blobURL := mustEnv("BLOB_URL")
+	blobURL2 := mustEnv("BLOB_URL_2")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
@@ -41,22 +45,28 @@ func main() {
 		azkustoingestv2.WithTokenProvider(staticTokenProvider(token)),
 	)
 	if err != nil {
-		log.Fatalf("Failed to create queued client: %v", err)
+		log.Fatalf("Failed to create queued client (%T)", err)
 	}
 	defer client.Close()
 
 	// --- Example 1: Ingest a single blob with status tracking ---
 	fmt.Println("=== Example 1: Queued ingestion from blob with tracking ===")
-	ingestBlobWithTracking(ctx, client, database, table, blobURL)
+	if err := ingestBlobWithTracking(ctx, client, database, table, blobURL); err != nil {
+		if ctx.Err() != nil {
+			fmt.Printf("  Stopped waiting for ingestion: %v. Its final status is unknown; do not resubmit without checking.\n", ctx.Err())
+			return
+		}
+		log.Fatalf("Queued ingestion failed (%T)", err)
+	}
 
 	// --- Example 2: Ingest multiple blobs in one request ---
 	fmt.Println("\n=== Example 2: Multi-blob queued ingestion ===")
-	ingestMultipleBlobs(ctx, client, database, table, blobURL)
+	ingestMultipleBlobs(ctx, client, database, table, blobURL, blobURL2)
 
 	fmt.Println("\nAll queued ingestion operations completed!")
 }
 
-func ingestBlobWithTracking(ctx context.Context, client *azkustoingestv2.QueuedIngestClient, database, table, blobURL string) {
+func ingestBlobWithTracking(ctx context.Context, client *azkustoingestv2.QueuedIngestClient, database, table, blobURL string) error {
 	resp, err := client.FromFile(ctx, blobURL,
 		azkustoingestv2.Database(database),
 		azkustoingestv2.Table(table),
@@ -65,7 +75,7 @@ func ingestBlobWithTracking(ctx context.Context, client *azkustoingestv2.QueuedI
 		azkustoingestv2.EnableTracking(),
 	)
 	if err != nil {
-		log.Fatalf("IngestBlobs failed: %v", err)
+		return err
 	}
 
 	fmt.Printf("  Submitted! OperationID=%s\n", resp.Response.OperationID)
@@ -79,36 +89,55 @@ func ingestBlobWithTracking(ctx context.Context, client *azkustoingestv2.QueuedI
 	}
 
 	fmt.Println("  Polling for status...")
+	return pollIngestionStatus(ctx, func(ctx context.Context) (*azkustoingestv2.OperationStatus, error) {
+		return client.GetOperationSummary(ctx, op)
+	})
+}
+
+func pollIngestionStatus(ctx context.Context, getSummary func(context.Context) (*azkustoingestv2.OperationStatus, error)) error {
 	for {
-		summary, err := client.GetOperationSummary(ctx, op)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		summary, err := getSummary(ctx)
 		if err != nil {
-			fmt.Printf("  Status poll error (retrying): %v\n", err)
-			time.Sleep(5 * time.Second)
-			continue
-		}
-
-		fmt.Printf("  Status: succeeded=%d, failed=%d, inProgress=%d\n",
-			summary.Succeeded, summary.Failed, summary.InProgress)
-
-		if summary.Succeeded > 0 || summary.Failed > 0 {
-			if summary.Failed > 0 {
-				// Get detailed failure information
-				details, _ := client.GetOperationDetails(ctx, op)
-				fmt.Printf("  FAILURE details: %+v\n", details)
-			} else {
-				fmt.Println("  Ingestion succeeded!")
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
-			break
+			fmt.Printf("  Status poll error (retrying): %T\n", err)
+		} else {
+			fmt.Printf("  Status: succeeded=%d, failed=%d, inProgress=%d\n",
+				summary.Succeeded, summary.Failed, summary.InProgress)
+
+			if summary.Succeeded > 0 || summary.Failed > 0 {
+				if summary.Failed > 0 {
+					fmt.Println("  Ingestion failed; inspect operation details securely rather than logging source URLs.")
+				} else {
+					fmt.Println("  Ingestion succeeded!")
+				}
+				return nil
+			}
 		}
 
-		time.Sleep(5 * time.Second)
+		timer := time.NewTimer(5 * time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 }
 
-func ingestMultipleBlobs(ctx context.Context, client *azkustoingestv2.QueuedIngestClient, database, table, blobURL string) {
-	// Create multiple blob sources (in practice these would be different blobs)
-	blob1, _ := ingestoptions.NewBlobSource(blobURL+"&part=1", ingestoptions.FormatJSON)
-	blob2, _ := ingestoptions.NewBlobSource(blobURL+"&part=2", ingestoptions.FormatJSON)
+func ingestMultipleBlobs(ctx context.Context, client *azkustoingestv2.QueuedIngestClient, database, table, blobURL1, blobURL2 string) {
+	blob1, err := ingestoptions.NewBlobSource(blobURL1, ingestoptions.FormatJSON)
+	if err != nil {
+		log.Fatalf("Invalid first blob source (%T)", err)
+	}
+	blob2, err := ingestoptions.NewBlobSource(blobURL2, ingestoptions.FormatJSON)
+	if err != nil {
+		log.Fatalf("Invalid second blob source (%T)", err)
+	}
 
 	props := &ingestoptions.IngestRequestProperties{
 		Format:              ingestoptions.FormatJSON,
@@ -120,7 +149,7 @@ func ingestMultipleBlobs(ctx context.Context, client *azkustoingestv2.QueuedInge
 	// Check how many blobs can be submitted in one request
 	maxBlobs, err := client.MaxSourcesPerMultiIngest(ctx)
 	if err != nil {
-		log.Printf("Warning: could not get max blobs limit: %v", err)
+		log.Printf("Warning: could not get max blobs limit (%T)", err)
 	} else {
 		fmt.Printf("  Max blobs per request: %d\n", maxBlobs)
 	}
@@ -131,7 +160,7 @@ func ingestMultipleBlobs(ctx context.Context, client *azkustoingestv2.QueuedInge
 		azkustoingestv2.Database(database), azkustoingestv2.Table(table),
 		azkustoingestv2.RequestProperties(props))
 	if err != nil {
-		log.Fatalf("Multi-blob IngestBlobs failed: %v", err)
+		log.Fatalf("Multi-blob IngestBlobs failed (%T)", err)
 	}
 
 	fmt.Printf("  Multi-blob submitted! OperationID=%s\n", resp.Response.OperationID)

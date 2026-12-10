@@ -5,6 +5,11 @@
 // chooses between streaming and queued ingestion based on data size and server
 // response. This is the recommended client for production use.
 //
+// Tracking, header skipping, extent tags, and ingest-by duplicate prevention
+// are effective only on the queued path, including queued fallback. These options
+// do not force queued ingestion and are not applied when streaming succeeds.
+// Use the queued client when those features are required for every ingestion.
+//
 // Usage:
 //
 //	export KUSTO_ENDPOINT="https://mycluster.kusto.windows.net"
@@ -44,7 +49,7 @@ func main() {
 		azkustoingestv2.WithTokenProvider(staticTokenProvider(token)),
 	)
 	if err != nil {
-		log.Fatalf("Failed to create managed streaming client: %v", err)
+		log.Fatalf("Failed to create managed streaming client (%T)", err)
 	}
 	defer client.Close()
 
@@ -76,7 +81,7 @@ func ingestSmallData(ctx context.Context, client *azkustoingestv2.ManagedStreami
 		azkustoingestv2.FileFormat(azkustoingestv2.CSV),
 		azkustoingestv2.EnableTracking())
 	if err != nil {
-		log.Fatalf("Small data ingestion failed: %v", err)
+		log.Fatalf("Small data ingestion failed (%T)", err)
 	}
 
 	fmt.Printf("  Success! Used %s path, OperationID=%s\n", resp.Kind, resp.Response.OperationID)
@@ -95,7 +100,7 @@ func ingestLargeData(ctx context.Context, client *azkustoingestv2.ManagedStreami
 	if err != nil {
 		// Note: This may fail if blob upload isn't configured.
 		// In production, the queued path uploads to blob storage first.
-		fmt.Printf("  Expected: large data triggers queued fallback. Error: %v\n", err)
+		fmt.Printf("  Expected: large data triggers queued fallback. Error type: %T\n", err)
 		return
 	}
 
@@ -114,34 +119,34 @@ func ingestJSON(ctx context.Context, client *azkustoingestv2.ManagedStreamingIng
 		azkustoingestv2.IngestionMappingRef("Logs_mapping", azkustoingestv2.MultiJSON),
 		azkustoingestv2.EnableTracking())
 	if err != nil {
-		log.Fatalf("JSON ingestion failed: %v", err)
+		log.Fatalf("JSON ingestion failed (%T)", err)
 	}
 
 	fmt.Printf("  Success! Used %s path, OperationID=%s\n", resp.Kind, resp.Response.OperationID)
 }
 
 func ingestWithBuilder(ctx context.Context, client *azkustoingestv2.ManagedStreamingIngestClient, database, table string) {
-	// Use the builder pattern for cleaner property construction
+	// The queued-only options below apply only when managed ingestion uses the queued path.
 	props, err := ingestoptions.NewIngestRequestPropertiesBuilder().
 		WithFormat(ingestoptions.FormatCSV).
 		WithTracking(true).
-		WithIgnoreFirstRecord(true). // Skip header row
+		WithIgnoreFirstRecord(true). // Skip header row only on the queued path
 		WithTags([]string{"ingest-by:unique-run-1"}).
-		WithIfNotExists([]string{"unique-run-1"}). // Idempotent ingestion
-		WithDropByTags([]string{"v1.0"}).          // Tag for later drop-by
+		WithIfNotExists([]string{"unique-run-1"}). // Duplicate prevention only on the queued path
+		WithDropByTags([]string{"v1.0"}).          // Tag queued extents for later drop-by
 		Build()
 	if err != nil {
-		log.Fatalf("Failed to build properties: %v", err)
+		log.Fatalf("Failed to build properties (%T)", err)
 	}
 
-	csvData := "header_time,header_id,api_version,data,user\n" + // Header (will be skipped)
+	csvData := "header_time,header_id,api_version,data,user\n" + // Header is not skipped on the streaming path
 		"2024-01-15T14:00:00Z,stu-901,v4.0,Builder pattern,user8\n"
 
 	resp, err := client.FromReader(ctx, strings.NewReader(csvData),
 		azkustoingestv2.Database(database), azkustoingestv2.Table(table),
 		azkustoingestv2.RequestProperties(props))
 	if err != nil {
-		log.Fatalf("Builder pattern ingestion failed: %v", err)
+		log.Fatalf("Builder pattern ingestion failed (%T)", err)
 	}
 
 	fmt.Printf("  Success! Used %s path, OperationID=%s\n", resp.Kind, resp.Response.OperationID)

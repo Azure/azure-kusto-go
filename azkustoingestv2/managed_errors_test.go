@@ -16,6 +16,7 @@ import (
 
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/policy"
+	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/testutil"
 )
 
 func withManagedStreamingPolicy(p policy.ManagedStreamingPolicy) ClientOption {
@@ -48,7 +49,7 @@ func TestManagedStreamingRetriesHTTPTransientErrors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var attempts atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := testutil.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodPost || r.URL.Path != "/v1/rest/ingest/db/table" {
 					t.Errorf("temporary streaming error unexpectedly used another endpoint: %s %s", r.Method, r.URL)
 					w.WriteHeader(http.StatusBadRequest)
@@ -110,7 +111,7 @@ func TestManagedStreamingReturnsPermanentErrorsWithoutFallback(t *testing.T) {
 		for _, blob := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/blob=%v", tc.name, blob), func(t *testing.T) {
 				var attempts, dmRequests atomic.Int32
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				server := testutil.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if r.URL.Path != "/v1/rest/ingest/db/table" {
 						dmRequests.Add(1)
 						w.WriteHeader(http.StatusBadRequest)
@@ -188,7 +189,7 @@ func TestManagedStreamingAttemptsStreamingAfterQueuedFallback(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/blob=%t", tc.name, blob), func(t *testing.T) {
 				var attempts, submissions atomic.Int32
 				var server *httptest.Server
-				server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				server = testutil.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if _, err := io.Copy(io.Discard, r.Body); err != nil {
 						t.Error(err)
 					}

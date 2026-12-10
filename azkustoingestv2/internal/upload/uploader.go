@@ -19,6 +19,7 @@ import (
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/config"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/resources"
+	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/utils"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/validation"
 )
 
@@ -199,8 +200,8 @@ func (u *ContainerUploaderBase) uploadWithRetries(
 		blobPath := container.BuildBlobPath(name, compression)
 		u.logger.Debug("uploading to container",
 			"attempt", attempt+1,
-			"container", container.ContainerName,
-			"blob", name,
+			"method", container.UploadMethod,
+			"sourceId", source.SourceID(),
 		)
 
 		checked := &uploadSourceReader{
@@ -221,7 +222,7 @@ func (u *ContainerUploaderBase) uploadWithRetries(
 			lastErr = err
 			u.logger.Warn("upload attempt failed",
 				"attempt", attempt+1,
-				"error", err,
+				"error", utils.SafeError(err),
 			)
 			if ctx.Err() != nil {
 				return nil, ctx.Err()

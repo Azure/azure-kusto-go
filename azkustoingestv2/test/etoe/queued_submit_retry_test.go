@@ -22,6 +22,7 @@ import (
 
 	"github.com/Azure/azure-kusto-go/azkustoingestv2"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
+	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/utils"
 )
 
 func TestQueuedSubmitRetryE2E(t *testing.T) {
@@ -40,11 +41,11 @@ func TestQueuedSubmitRetryE2E(t *testing.T) {
 	)
 	client, err := azkustoingestv2.NewQueuedClient(env.dmURL, opts...)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal(utils.SafeError(err))
 	}
 	t.Cleanup(func() {
 		if err := client.Close(); err != nil {
-			t.Errorf("closing retry E2E client: %v", err)
+			t.Errorf("closing retry E2E client: %v", utils.SafeError(err))
 		}
 	})
 	sourceID := uuid.New()
@@ -53,7 +54,7 @@ func TestQueuedSubmitRetryE2E(t *testing.T) {
 		azkustoingestv2.WithSourceID(sourceID),
 		azkustoingestv2.FlushImmediately(), azkustoingestv2.EnableTracking())
 	if err != nil || response == nil || response.Kind != ingestoptions.IngestKindQueued {
-		t.Fatalf("queued submission failed: response=%+v error=%v", response, err)
+		t.Fatalf("queued submission failed: response=%+v error=%v", response, utils.SafeError(err))
 	}
 	transport.mu.Lock()
 	attempts := append([]queuedSubmitAttempt(nil), transport.attempts...)
@@ -75,7 +76,7 @@ func TestQueuedSubmitRetryE2E(t *testing.T) {
 		IngestKind: ingestoptions.IngestKindQueued,
 	}, azkustoingestv2.WithPollingInterval(time.Second), azkustoingestv2.WithPollingTimeout(time.Minute))
 	if err != nil {
-		t.Fatalf("waiting for accepted ingestion: %v", err)
+		t.Fatalf("waiting for accepted ingestion: %v", utils.SafeError(err))
 	}
 	if len(status.Details) != 1 || status.Details[0].SourceID != sourceID.String() ||
 		status.Details[0].Status != "Succeeded" {

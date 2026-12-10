@@ -39,7 +39,7 @@ func main() {
 		azkustoingestv2.WithTokenProvider(staticTokenProvider(token)),
 	)
 	if err != nil {
-		log.Fatalf("Failed to create streaming client: %v", err)
+		log.Fatalf("Failed to create streaming client (%T)", err)
 	}
 	defer client.Close()
 
@@ -58,7 +58,7 @@ func ingestFromFile(ctx context.Context, client *azkustoingestv2.StreamingIngest
 	// Create a temporary CSV file
 	tmpFile, err := os.CreateTemp("", "sample-*.csv")
 	if err != nil {
-		log.Fatalf("Failed to create temp file: %v", err)
+		log.Fatalf("Failed to create temp file (%T)", err)
 	}
 	defer os.Remove(tmpFile.Name())
 
@@ -72,7 +72,7 @@ func ingestFromFile(ctx context.Context, client *azkustoingestv2.StreamingIngest
 		azkustoingestv2.FileFormat(azkustoingestv2.CSV),
 	)
 	if err != nil {
-		log.Fatalf("Streaming ingestion from file failed: %v", err)
+		log.Fatalf("Streaming ingestion from file failed (%T)", err)
 	}
 
 	fmt.Printf("  Success! Kind=%s\n", resp.Kind)
@@ -89,7 +89,7 @@ func ingestFromStream(ctx context.Context, client *azkustoingestv2.StreamingInge
 		azkustoingestv2.FileFormat(azkustoingestv2.CSV),
 	)
 	if err != nil {
-		log.Fatalf("Streaming ingestion from stream failed: %v", err)
+		log.Fatalf("Streaming ingestion from stream failed (%T)", err)
 	}
 
 	fmt.Printf("  Success! Kind=%s\n", resp.Kind)

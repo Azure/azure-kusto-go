@@ -24,6 +24,7 @@ import (
 
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/policy"
+	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/testutil"
 )
 
 type managedReplayPolicy struct {
@@ -128,7 +129,7 @@ func TestManagedStreamingReplaysPayload(t *testing.T) {
 			var attempts, submissions int
 			var uploaded []byte
 			var server *httptest.Server
-			server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server = testutil.NewTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
 				defer mu.Unlock()
 				switch {
@@ -279,7 +280,7 @@ func TestManagedStreamingReplaysPayload(t *testing.T) {
 
 func TestManagedStreamingReadFailureDoesNotSubmit(t *testing.T) {
 	want := errors.New("source read failed")
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := testutil.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("read failure must not submit a request: %s", r.URL)
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
@@ -311,7 +312,7 @@ func TestManagedStreamingCancellationDoesNotFallBack(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := testutil.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if !strings.HasPrefix(r.URL.Path, "/v1/rest/ingest/") {
 					t.Errorf("canceled ingestion must not use the queued path: %s", r.URL)
 				}

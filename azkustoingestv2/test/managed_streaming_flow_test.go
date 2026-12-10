@@ -11,13 +11,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/Azure/azure-kusto-go/azkustoingestv2"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
+	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/testutil"
 )
 
 // newTestManagedClient creates a managed streaming client backed by httptest servers.
@@ -25,11 +25,12 @@ import (
 func newTestManagedClient(t *testing.T, engineHandler, dmHandler http.HandlerFunc) (*azkustoingestv2.ManagedStreamingIngestClient, func()) {
 	t.Helper()
 
-	engineSrv := httptest.NewServer(engineHandler)
+	engineSrv := testutil.NewTLSServer(t, engineHandler)
 	dmSrv := newQueuedTestServer(t, dmHandler)
 
 	managed, err := azkustoingestv2.NewManagedStreamingClient(
 		dmSrv.URL, engineSrv.URL,
+		azkustoingestv2.WithHTTPClient(engineSrv.Client()),
 		azkustoingestv2.WithTokenProvider(func(ctx context.Context) (string, error) { return "token", nil }),
 		azkustoingestv2.WithClientDetails(ingestoptions.NewClientDetails("test", "user", "1.0")),
 	)
@@ -227,7 +228,7 @@ func TestManagedStreaming_PermanentError_DoesNotBypassNextStreamingRequest(t *te
 		w.WriteHeader(http.StatusBadRequest)
 	})
 
-	engineDisabledSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	engineDisabledSrv := testutil.NewTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if engineCalls.Add(1) > 1 {
 			w.WriteHeader(http.StatusOK)
 			return
@@ -249,6 +250,7 @@ func TestManagedStreaming_PermanentError_DoesNotBypassNextStreamingRequest(t *te
 
 	managed, err := azkustoingestv2.NewManagedStreamingClient(
 		dmSrv.URL, engineDisabledSrv.URL,
+		azkustoingestv2.WithHTTPClient(engineDisabledSrv.Client()),
 		azkustoingestv2.WithTokenProvider(func(ctx context.Context) (string, error) { return "token", nil }),
 	)
 	if err != nil {
@@ -334,7 +336,7 @@ func TestManagedStreaming_GetOperationSummary_DelegatesBasedOnKind(t *testing.T)
 
 	t.Run("queued_delegates_to_api", func(t *testing.T) {
 		t.Parallel()
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := testutil.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"status": map[string]interface{}{

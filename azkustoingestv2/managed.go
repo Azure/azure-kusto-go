@@ -14,6 +14,7 @@ import (
 
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/policy"
+	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/utils"
 )
 
 // ManagedStreamingIngestClient combines streaming and queued ingestion.
@@ -195,7 +196,7 @@ func (c *ManagedStreamingIngestClient) invokeStreamingWithFallback(ctx context.C
 	}
 	// Streaming failed, fall back to queued
 	c.logger.Warn("streaming ingestion failed, falling back to queued",
-		"lastError", lastErr,
+		"lastError", utils.SafeError(lastErr),
 	)
 	return c.invokeQueued(ctx, database, table, source, props)
 }

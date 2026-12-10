@@ -11,7 +11,7 @@ The original package, `github.com/Azure/azure-kusto-go` is no longer published.
 Instead, there are two new packages:
 - `github.com/Azure/azure-kusto-go/azkustodata` - for query and management commands.
 - `github.com/Azure/azure-kusto-go/azkustoingest` - original ingestion client using Azure Storage SDK queues.
-- `github.com/Azure/azure-kusto-go/azkustoingestv2` *(recommended)* - next-generation ingestion client with HTTP-based REST APIs, managed streaming, and status tracking.
+- `github.com/Azure/azure-kusto-go/azkustoingestv2` - Ingestion client with HTTP-based REST APIs, managed streaming, and status tracking - to be used when accessing Fabric eventhouse/ADX which has inbound/outbound network restrictions.
 
 For more information, see the [migration guide](MIGRATION.md) and [changelog](CHANGELOG.md)
 

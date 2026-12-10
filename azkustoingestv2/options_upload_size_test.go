@@ -17,6 +17,7 @@ import (
 
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/policy"
+	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/testutil"
 )
 
 func TestEmptyUploadDoesNotSubmitQueuedRequest(t *testing.T) {
@@ -32,7 +33,7 @@ func TestEmptyUploadDoesNotSubmitQueuedRequest(t *testing.T) {
 				t.Run(fmt.Sprintf("%s/managed=%v/%s", method, managed, tc.name), func(t *testing.T) {
 					var submitted atomic.Int32
 					var server *httptest.Server
-					server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					server = testutil.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						switch r.URL.Path {
 						case "/v1/rest/ingestion/configuration":
 							key := "containers"

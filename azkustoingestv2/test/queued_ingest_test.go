@@ -92,7 +92,7 @@ func TestQueuedIngest_BlobSource_PostsCorrectPayload(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := newTestQueuedClient(t, srv.URL, "test-token-xyz")
+	client := newTestQueuedClient(t, srv, "test-token-xyz")
 
 	blob := mustBlobSource(t,
 		"https://storage.blob.core.windows.net/container/data.csv.gz?sas=token",
@@ -284,7 +284,7 @@ func TestQueuedIngest_IfNotExists(t *testing.T) {
 					Tags:        []string{"ingest-by:batch-42"},
 				}
 			}
-			client := newTestQueuedClient(t, srv.URL, "token")
+			client := newTestQueuedClient(t, srv, "token")
 			source := mustBlobSource(t, "https://storage/data.csv", ingestoptions.FormatCSV)
 			if tc.optionJSON != "" {
 				_, err = client.FromFile(t.Context(), source.BlobPath(),
@@ -388,7 +388,7 @@ func TestQueuedIngest_ValidationPolicy(t *testing.T) {
 					} else {
 						srv := newQueuedTestServer(t, dmHandler)
 						defer srv.Close()
-						client = newTestQueuedClient(t, srv.URL, "token")
+						client = newTestQueuedClient(t, srv, "token")
 					}
 
 					source := mustBlobSource(t, "https://storage/data.csv", ingestoptions.FormatCSV)
@@ -454,7 +454,7 @@ func TestQueuedIngest_BlobValidation_FormatMismatch(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := newTestQueuedClient(t, srv.URL, "token")
+	client := newTestQueuedClient(t, srv, "token")
 
 	blobs := []*ingestoptions.BlobSource{
 		mustBlobSource(t, "https://storage/a.csv", ingestoptions.FormatCSV),
@@ -481,7 +481,7 @@ func TestQueuedIngest_BlobValidation_DuplicateURLs(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := newTestQueuedClient(t, srv.URL, "token")
+	client := newTestQueuedClient(t, srv, "token")
 
 	blobs := []*ingestoptions.BlobSource{
 		mustBlobSource(t, "https://storage/data.csv?sas=A", ingestoptions.FormatCSV),
@@ -517,7 +517,7 @@ func TestQueuedIngest_ServerError_ParsesOneAPI(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := newTestQueuedClient(t, srv.URL, "token")
+	client := newTestQueuedClient(t, srv, "token")
 
 	blob := mustBlobSource(t, "https://storage/bad.csv", ingestoptions.FormatCSV)
 	_, err := client.IngestBlobs(context.Background(),
@@ -547,7 +547,7 @@ func TestQueuedIngest_ServerError_404IsNonPermanent(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := newTestQueuedClient(t, srv.URL, "token")
+	client := newTestQueuedClient(t, srv, "token")
 
 	blob := mustBlobSource(t, "https://storage/data.csv", ingestoptions.FormatCSV)
 	_, err := client.IngestBlobs(context.Background(),
@@ -591,7 +591,7 @@ func TestQueuedIngest_GetOperationStatus(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := newTestQueuedClient(t, srv.URL, "token")
+	client := newTestQueuedClient(t, srv, "token")
 
 	op := &azkustoingestv2.IngestionOperation{
 		Database:    "mydb",
@@ -648,7 +648,7 @@ func TestQueuedIngest_GetOperationSummary(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := newTestQueuedClient(t, srv.URL, "token")
+	client := newTestQueuedClient(t, srv, "token")
 
 	op := &azkustoingestv2.IngestionOperation{
 		Database:    "db",
@@ -680,7 +680,7 @@ func TestQueuedIngest_Headers_AreSet(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := newTestQueuedClient(t, srv.URL, "token")
+	client := newTestQueuedClient(t, srv, "token")
 
 	blob := mustBlobSource(t, "https://storage/data.csv", ingestoptions.FormatCSV)
 	_, _ = client.IngestBlobs(context.Background(),

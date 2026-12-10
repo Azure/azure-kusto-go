@@ -25,6 +25,7 @@ import (
 
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/policy"
+	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/testutil"
 )
 
 type sourceIngestClient interface {
@@ -67,9 +68,9 @@ func newMockIngestServices(t *testing.T, method ingestoptions.UploadMethod) *moc
 	c := &mockIngestServices{t: t, method: method, blobs: make(map[string]*mockUploadedBlob)}
 	c.storage = httptest.NewServer(http.HandlerFunc(c.serveStorage))
 	t.Cleanup(c.storage.Close)
-	c.dm = httptest.NewServer(http.HandlerFunc(c.serveDM))
+	c.dm = testutil.NewTLSServer(t, http.HandlerFunc(c.serveDM))
 	t.Cleanup(c.dm.Close)
-	c.engine = httptest.NewServer(http.HandlerFunc(c.serveEngine))
+	c.engine = testutil.NewTLSServer(t, http.HandlerFunc(c.serveEngine))
 	t.Cleanup(c.engine.Close)
 	return c
 }
@@ -77,6 +78,7 @@ func newMockIngestServices(t *testing.T, method ingestoptions.UploadMethod) *moc
 func (c *mockIngestServices) newClient(managed bool, options ...ClientOption) sourceIngestClient {
 	c.t.Helper()
 	opts := []ClientOption{
+		WithHTTPClient(c.dm.Client()),
 		WithTokenProvider(func(context.Context) (string, error) { return "mock-kusto-token", nil }),
 		WithUploadMethod(c.method),
 	}
@@ -366,7 +368,7 @@ func TestStreamingRejectsInlineMappings(t *testing.T) {
 		for _, reference := range []string{"", "CSVMapping"} {
 			t.Run(fmt.Sprintf("%s/reference=%s", kind, reference), func(t *testing.T) {
 				var requests int
-				client, err := NewStreamingClient("http://localhost",
+				client, err := NewStreamingClient("https://localhost",
 					WithHTTPClient(&http.Client{Transport: endpointCorrectionTransport(func(r *http.Request) (*http.Response, error) {
 						requests++
 						if r.Body != nil {
@@ -419,7 +421,7 @@ func TestManagedBlobMappingLegacyParity(t *testing.T) {
 				attempts := 0
 				httpClient := &http.Client{Transport: endpointCorrectionTransport(func(r *http.Request) (*http.Response, error) {
 					if !strings.HasPrefix(r.URL.String(), cluster.engine.URL+"/") {
-						return http.DefaultTransport.RoundTrip(r)
+						return cluster.dm.Client().Transport.RoundTrip(r)
 					}
 					attempts++
 					if r.URL.Query().Get("mappingName") != reference {

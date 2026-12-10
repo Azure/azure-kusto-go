@@ -110,6 +110,7 @@ func WithHTTPClient(client *http.Client) ClientOption {
 }
 
 // WithSkipSecurityChecks disables trusted-endpoint validation for custom endpoints.
+// Authenticated requests still require HTTPS, including localhost and loopback addresses.
 // Only enable this for endpoints you trust.
 func WithSkipSecurityChecks(skip bool) ClientOption {
 	return func(c *clientConfig) { c.SkipSecurityChecks = skip }
@@ -140,10 +141,9 @@ func buildBaseClient(cfg *clientConfig) (*httpclient.BaseClient, error) {
 		cfg.DMURL = endpoints.GetIngestionEndpoint(cfg.DMURL)
 		cfg.EngineURL = endpoints.GetQueryEndpoint(cfg.EngineURL)
 	}
-	trusted := endpoints.DefaultKustoTrustedEndpoints()
 	for _, endpoint := range []string{cfg.DMURL, cfg.EngineURL} {
 		if endpoint != "" {
-			if err := trusted.ValidateEndpointURL(endpoint, cfg.SkipSecurityChecks); err != nil {
+			if err := endpoints.ValidateEndpointTransport(endpoint, cfg.TokenProvider != nil); err != nil {
 				return nil, err
 			}
 		}

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
+	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/utils"
 )
 
 func closeIngestionSource(source ingestoptions.IngestionSource, logger *slog.Logger) {
@@ -24,6 +25,6 @@ func closeIngestionSource(source ingestoptions.IngestionSource, logger *slog.Log
 		return
 	}
 	if err := source.Close(); err != nil {
-		logger.Warn("failed to close ingestion source", "source", source.Name(), "error", err)
+		logger.Warn("failed to close ingestion source", "sourceId", source.SourceID(), "error", utils.SafeError(err))
 	}
 }

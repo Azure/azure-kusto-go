@@ -13,7 +13,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,6 +21,7 @@ import (
 	"github.com/Azure/azure-kusto-go/azkustoingestv2"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/httpclient"
+	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/testutil"
 )
 
 // TestStreamingIngest_BlobSource_SendsJSON verifies that BlobSource results in a JSON body
@@ -34,7 +34,7 @@ func TestStreamingIngest_BlobSource_SendsJSON(t *testing.T) {
 	var capturedURL string
 	var capturedContentEncoding string
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := testutil.NewTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		capturedBody, _ = io.ReadAll(r.Body)
 		capturedContentType = r.Header.Get("Content-Type")
 		capturedURL = r.URL.RequestURI()
@@ -46,6 +46,7 @@ func TestStreamingIngest_BlobSource_SendsJSON(t *testing.T) {
 	baseClient := httpclient.NewBaseClient(
 		func(ctx context.Context) (string, error) { return "token", nil },
 		ingestoptions.NewClientDetails("app", "user", "1.0"),
+		httpclient.WithHTTPClient(srv.Client()),
 	)
 	apiClient := azkustoingestv2.NewAPIClient(srv.URL, srv.URL, baseClient)
 	client := azkustoingestv2.NewStreamingIngestClient(apiClient)
@@ -111,7 +112,7 @@ func TestStreamingIngest_StreamSource_SendsOctetStream(t *testing.T) {
 	var capturedURL string
 	var capturedContentEncoding string
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := testutil.NewTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		capturedBody, _ = io.ReadAll(r.Body)
 		capturedContentType = r.Header.Get("Content-Type")
 		capturedURL = r.URL.RequestURI()
@@ -123,6 +124,7 @@ func TestStreamingIngest_StreamSource_SendsOctetStream(t *testing.T) {
 	baseClient := httpclient.NewBaseClient(
 		func(ctx context.Context) (string, error) { return "token", nil },
 		ingestoptions.NewClientDetails("app", "user", "1.0"),
+		httpclient.WithHTTPClient(srv.Client()),
 	)
 	apiClient := azkustoingestv2.NewAPIClient(srv.URL, srv.URL, baseClient)
 	client := azkustoingestv2.NewStreamingIngestClient(apiClient)
@@ -214,7 +216,7 @@ func TestStreamingIngest_Compression(t *testing.T) {
 					body    []byte
 				}
 				requests := make(chan request, 1)
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				server := testutil.NewTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					body, err := io.ReadAll(r.Body)
 					if err != nil {
 						t.Error(err)
@@ -225,6 +227,7 @@ func TestStreamingIngest_Compression(t *testing.T) {
 				defer server.Close()
 				baseClient := httpclient.NewBaseClient(
 					func(context.Context) (string, error) { return "token", nil }, nil,
+					httpclient.WithHTTPClient(server.Client()),
 				)
 				apiClient := azkustoingestv2.NewAPIClient(server.URL, server.URL, baseClient)
 				streamingClient := azkustoingestv2.NewStreamingIngestClient(apiClient)
@@ -232,6 +235,7 @@ func TestStreamingIngest_Compression(t *testing.T) {
 				if kind == "managed-stream" {
 					managed, err := azkustoingestv2.NewManagedStreamingClient(
 						server.URL, server.URL,
+						azkustoingestv2.WithHTTPClient(server.Client()),
 						azkustoingestv2.WithTokenProvider(func(context.Context) (string, error) { return "token", nil }),
 					)
 					if err != nil {
@@ -316,7 +320,7 @@ func TestStreamingIngest_CompressedSizeLimitFromService(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := ingestoptions.NewStreamSource(io.NopCloser(bytes.NewReader(payload)), ingestoptions.FormatCSV)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := testutil.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		size, err := io.Copy(io.Discard, r.Body)
 		if err != nil {
 			t.Error(err)
@@ -344,7 +348,7 @@ func TestStreamingIngest_LargePayloadStreams(t *testing.T) {
 	t.Parallel()
 
 	var received int64
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := testutil.NewTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var err error
 		received, err = io.Copy(io.Discard, r.Body)
 		if err != nil {
@@ -357,6 +361,7 @@ func TestStreamingIngest_LargePayloadStreams(t *testing.T) {
 	baseClient := httpclient.NewBaseClient(
 		func(ctx context.Context) (string, error) { return "token", nil },
 		ingestoptions.NewClientDetails("app", "user", "1.0"),
+		httpclient.WithHTTPClient(srv.Client()),
 	)
 	apiClient := azkustoingestv2.NewAPIClient(srv.URL, srv.URL, baseClient)
 	client := azkustoingestv2.NewStreamingIngestClient(apiClient)
@@ -409,7 +414,7 @@ func TestStreamingIngest_EmptyTable(t *testing.T) {
 func TestStreamingIngest_ServerError_Propagated(t *testing.T) {
 	t.Parallel()
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := testutil.NewTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(map[string]interface{}{
@@ -425,6 +430,7 @@ func TestStreamingIngest_ServerError_Propagated(t *testing.T) {
 	baseClient := httpclient.NewBaseClient(
 		func(ctx context.Context) (string, error) { return "token", nil },
 		ingestoptions.NewClientDetails("app", "user", "1.0"),
+		httpclient.WithHTTPClient(srv.Client()),
 	)
 	apiClient := azkustoingestv2.NewAPIClient(srv.URL, srv.URL, baseClient)
 	client := azkustoingestv2.NewStreamingIngestClient(apiClient)
@@ -466,7 +472,7 @@ func TestStreamingIngest_FileSource_SendsOctetStream(t *testing.T) {
 	var capturedBody []byte
 	var capturedContentEncoding string
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := testutil.NewTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		capturedContentType = r.Header.Get("Content-Type")
 		capturedContentEncoding = r.Header.Get("Content-Encoding")
 		capturedBody, _ = io.ReadAll(r.Body)
@@ -477,6 +483,7 @@ func TestStreamingIngest_FileSource_SendsOctetStream(t *testing.T) {
 	baseClient := httpclient.NewBaseClient(
 		func(ctx context.Context) (string, error) { return "token", nil },
 		ingestoptions.NewClientDetails("app", "user", "1.0"),
+		httpclient.WithHTTPClient(srv.Client()),
 	)
 	apiClient := azkustoingestv2.NewAPIClient(srv.URL, srv.URL, baseClient)
 	client := azkustoingestv2.NewStreamingIngestClient(apiClient)

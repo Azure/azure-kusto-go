@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -22,6 +21,7 @@ import (
 
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/policy"
+	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/testutil"
 	"github.com/google/uuid"
 )
 
@@ -34,7 +34,9 @@ func TestQueuedOnlyOptionsRemainAvailableToQueuedAndManagedClients(t *testing.T)
 			}
 			client := cluster.newClient(mode != "queued")
 			result, err := client.FromReader(t.Context(), strings.NewReader("Alice,30\n"),
-				Database("db"), Table("table"), IngestionMappingRef("CSVMapping", CSV),
+				Database("db"), Table("table"),
+				RequestProperties(&ingestoptions.IngestRequestProperties{DropByTags: []string{"old-data"}}),
+				IngestionMappingRef("CSVMapping", CSV),
 				FlushImmediately(), Tags([]string{"tag"}), IfNotExists(`["tag"]`),
 				IgnoreFirstRecord(), EnableTracking())
 			wantKind := ingestoptions.IngestKindQueued
@@ -60,7 +62,7 @@ func TestQueuedOnlyOptionsRemainAvailableToQueuedAndManagedClients(t *testing.T)
 			}
 			props := cluster.submissions[0].Properties
 			if !props.SkipBatching || !props.IgnoreFirstRecord || !props.EnableTracking ||
-				!slices.Equal(props.Tags, []string{"tag"}) || !slices.Equal(props.IngestIfNotExists, []string{"tag"}) {
+				!slices.Equal(props.Tags, []string{"tag", "drop-by:old-data"}) || !slices.Equal(props.IngestIfNotExists, []string{"tag"}) {
 				t.Fatalf("queued-only properties were not preserved: %+v", props)
 			}
 		})
@@ -87,6 +89,7 @@ func TestDeleteSourceFromFile(t *testing.T) {
 				if mode == "streaming" {
 					var err error
 					client, err = NewStreamingClient(cluster.engine.URL,
+						WithHTTPClient(cluster.engine.Client()),
 						WithTokenProvider(func(context.Context) (string, error) { return "mock-kusto-token", nil }))
 					if err != nil {
 						t.Fatal(err)
@@ -234,7 +237,7 @@ func TestFileMethodsResolveDestination(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			var mu sync.Mutex
 			var paths, formats []string
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := testutil.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				if r.URL.Path == "/v1/rest/ingestion/configuration" {
 					_, _ = io.WriteString(w, `{"ingestionSettings":{"maxBlobsPerBatch":20}}`)
@@ -318,7 +321,7 @@ func TestFromReaderOwnership(t *testing.T) {
 	for _, failure := range []bool{false, true} {
 		for _, ownership := range []string{"default", "leave-open", "sdk-owned"} {
 			t.Run(fmt.Sprintf("%s/failure=%t", ownership, failure), func(t *testing.T) {
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				server := testutil.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if _, err := io.Copy(io.Discard, r.Body); err != nil {
 						t.Error(err)
 					}
@@ -562,7 +565,7 @@ func TestNormalizeIngestProperties(t *testing.T) {
 
 func TestStreamingUsesSourceFormatWithNilProperties(t *testing.T) {
 	formats := make(chan string, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := testutil.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		formats <- r.URL.Query().Get("streamFormat")
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -595,7 +598,7 @@ func TestQueuedBatchResolvesUnknownFormats(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			formats := make(chan string, 1)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server := testutil.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				if r.Method == http.MethodGet {
 					_, _ = io.WriteString(w, `{"ingestionSettings":{"maxBlobsPerBatch":70}}`)
@@ -650,7 +653,7 @@ func TestQueuedBatchResolvesUnknownFormats(t *testing.T) {
 
 func TestManagedFallbackResolvesFormatWithNilProperties(t *testing.T) {
 	formats := make(chan string, 2)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := testutil.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet:

@@ -19,6 +19,7 @@ import (
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/config"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/httpclient"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/upload"
+	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/utils"
 )
 
 // QueuedIngestClient handles ingestion through the queued ingestion path.
@@ -138,7 +139,7 @@ func (c *QueuedIngestClient) ingestBlobs(ctx context.Context, database, table st
 		sanitized := sanitizeBlobURL(s.BlobPath())
 		if seen[sanitized] {
 			return nil, ingestoptions.NewIngestClientError(
-				fmt.Sprintf("duplicate blob source detected: %s", sanitized), nil, true,
+				fmt.Sprintf("duplicate blob source detected: %s", s.SourceID()), nil, true,
 			)
 		}
 		seen[sanitized] = true
@@ -210,7 +211,7 @@ func (c *QueuedIngestClient) ingestBlobs(ctx context.Context, database, table st
 func (c *QueuedIngestClient) MaxSourcesPerMultiIngest(ctx context.Context) (int, error) {
 	cfg, err := c.configCache.GetConfiguration(ctx)
 	if err != nil {
-		c.logger.Warn("failed to get max sources from configuration, using default", "error", err)
+		c.logger.Warn("failed to get max sources from configuration, using default", "error", utils.SafeError(err))
 		return ingestoptions.MaxBlobsPerBatch, nil
 	}
 	if cfg.IngestionSettings() != nil && cfg.IngestionSettings().MaxBlobsPerBatch > 0 {

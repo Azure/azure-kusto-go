@@ -17,6 +17,7 @@ import (
 
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/httpclient"
+	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/utils"
 )
 
 const queuedSubmitMaxRetryAfter = 60 * time.Second
@@ -65,7 +66,7 @@ func (c *QueuedIngestClient) submitWithRetries(ctx context.Context, database, ta
 			delay = min(delay, time.Duration(1<<63-1)-jitter) + jitter
 		}
 		c.logger.Warn("retrying queued ingestion submission",
-			"database", database, "table", table, "retry", retry+1, "delay", delay, "error", err)
+			"database", database, "table", table, "retry", retry+1, "delay", delay, "error", utils.SafeError(err))
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():

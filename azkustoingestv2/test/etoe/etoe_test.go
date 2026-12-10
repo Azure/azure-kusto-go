@@ -19,6 +19,7 @@ import (
 
 	"github.com/Azure/azure-kusto-go/azkustoingestv2"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
+	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/utils"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/test/e2ehelpers"
 )
 
@@ -26,7 +27,7 @@ func TestQueuedIngestion(t *testing.T) {
 	env := newEnvironment(t, false)
 	client, err := azkustoingestv2.NewQueuedClient(env.dmURL, env.options...)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal(utils.SafeError(err))
 	}
 	env.ingestAndVerify(t, client, ingestoptions.IngestKindQueued)
 }
@@ -35,7 +36,7 @@ func TestStreamingIngestion(t *testing.T) {
 	env := newEnvironment(t, true)
 	client, err := azkustoingestv2.NewStreamingClient(env.engineURL, env.options...)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal(utils.SafeError(err))
 	}
 	env.ingestAndVerify(t, client, ingestoptions.IngestKindStreaming)
 }
@@ -59,7 +60,7 @@ func TestManagedStreamingIngestion(t *testing.T) {
 			}
 			client, err := azkustoingestv2.NewManagedStreamingClient(env.dmURL, env.engineURL, env.options...)
 			if err != nil {
-				t.Fatal(err)
+				t.Fatal(utils.SafeError(err))
 			}
 			env.ingestAndVerify(t, client, wantKind)
 			if fallback {
@@ -105,11 +106,11 @@ func newEnvironment(t *testing.T, streaming bool) *environment {
 	t.Cleanup(httpClient.CloseIdleConnections)
 	tokenProvider, err := e2ehelpers.TokenProviderFromEnvironment(ctx, engineURL, httpClient)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal(utils.SafeError(err))
 	}
 	queryClient, err := e2ehelpers.NewClient(engineURL, database, httpClient, tokenProvider)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal(utils.SafeError(err))
 	}
 	env := &environment{
 		ctx:         ctx,
@@ -126,11 +127,11 @@ func newEnvironment(t *testing.T, streaming bool) *environment {
 	env.options = append(env.options, azkustoingestv2.WithDefaultTable(env.table))
 	t.Cleanup(func() {
 		if err := queryClient.DropTable(context.Background(), env.table); err != nil {
-			t.Logf("WARNING: dropping E2E table %s failed: %v", env.table, err)
+			t.Logf("WARNING: dropping E2E table %s failed: %v", env.table, utils.SafeError(err))
 		}
 	})
 	if err := queryClient.CreateTable(ctx, env.table, "(ID:int, Value:string)", streaming); err != nil {
-		t.Fatalf("setting up E2E table %s: %v", env.table, err)
+		t.Fatalf("setting up E2E table %s: %v", env.table, utils.SafeError(err))
 	}
 	return env
 }
@@ -139,7 +140,7 @@ func (e *environment) ingestAndVerify(t *testing.T, client azkustoingestv2.Inges
 	t.Helper()
 	t.Cleanup(func() {
 		if err := client.Close(); err != nil {
-			t.Errorf("closing ingestion client: %v", err)
+			t.Errorf("closing ingestion client: %v", utils.SafeError(err))
 		}
 	})
 	options := []azkustoingestv2.FileOption{azkustoingestv2.FileFormat(azkustoingestv2.CSV)}
@@ -148,7 +149,7 @@ func (e *environment) ingestAndVerify(t *testing.T, client azkustoingestv2.Inges
 	}
 	resp, err := client.FromReader(e.ctx, strings.NewReader("1,first\n2,second\n3,third\n"), options...)
 	if err != nil {
-		t.Fatalf("ingesting CSV: %v", err)
+		t.Fatalf("ingesting CSV: %v", utils.SafeError(err))
 	}
 	if resp == nil || resp.Kind != wantKind {
 		t.Fatalf("ingestion response = %+v, want route %v", resp, wantKind)
@@ -169,11 +170,11 @@ func (e *environment) verifyRows(t *testing.T, want []ingestedRecord) {
 	for {
 		results, err := e.queryClient.Query(e.ctx, statement)
 		if err != nil {
-			t.Fatalf("querying ingested rows: %v", err)
+			t.Fatalf("querying ingested rows: %v", utils.SafeError(err))
 		}
 		got, err := e2ehelpers.Rows[ingestedRecord](results)
 		if err != nil {
-			t.Fatalf("decoding ingested rows: %v", err)
+			t.Fatalf("decoding ingested rows: %v", utils.SafeError(err))
 		}
 		if len(got) >= len(want) {
 			if !reflect.DeepEqual(got, want) {

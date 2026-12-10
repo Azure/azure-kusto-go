@@ -10,11 +10,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 
 	"github.com/google/uuid"
 
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
-	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/endpoints"
 )
 
 // TokenProvider returns a bearer token for authentication.
@@ -36,7 +36,7 @@ type BaseClient struct {
 	tokenProvider TokenProvider
 	clientDetails *ingestoptions.ClientDetails
 
-	trustedEndpoints   *endpoints.KustoTrustedEndpoints
+	validatedEndpoints sync.Map
 	skipSecurityChecks bool
 }
 
@@ -44,6 +44,7 @@ type BaseClient struct {
 type Option func(*BaseClient)
 
 // WithSkipSecurityChecks disables trusted-endpoint validation.
+// Authenticated requests still require HTTPS, including localhost and loopback addresses.
 func WithSkipSecurityChecks(skip bool) Option {
 	return func(b *BaseClient) { b.skipSecurityChecks = skip }
 }
@@ -65,8 +66,6 @@ func NewBaseClient(
 		},
 		tokenProvider: tokenProvider,
 		clientDetails: clientDetails,
-
-		trustedEndpoints: endpoints.DefaultKustoTrustedEndpoints(),
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -89,7 +88,7 @@ func (c *BaseClient) DoWithHeaders(ctx context.Context, method, url string, body
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
-	if err := c.trustedEndpoints.ValidateEndpointURL(req.URL.String(), c.skipSecurityChecks); err != nil {
+	if err := c.validateEndpoint(ctx, req.URL); err != nil {
 		if req.Body != nil {
 			req.Body.Close()
 		}

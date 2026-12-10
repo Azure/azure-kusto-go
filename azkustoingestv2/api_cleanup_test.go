@@ -33,6 +33,9 @@ type cleanupTransport struct {
 }
 
 func (t cleanupTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path == "/v1/rest/auth/metadata" {
+		return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
+	}
 	return &http.Response{
 		StatusCode: t.status,
 		Header:     make(http.Header),

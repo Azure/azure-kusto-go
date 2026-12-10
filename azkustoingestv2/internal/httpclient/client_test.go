@@ -19,7 +19,11 @@ import (
 func TestBaseClient_HeadersSet(t *testing.T) {
 	var capturedHeaders http.Header
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == authMetadataPath {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		capturedHeaders = r.Header.Clone()
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -61,7 +65,11 @@ func TestBaseClient_HeadersSet(t *testing.T) {
 
 func TestBaseClient_RequestHeadersArePerRequest(t *testing.T) {
 	requests := make(chan http.Header, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == authMetadataPath {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		requests <- r.Header.Clone()
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -93,6 +101,10 @@ func TestBaseClient_RequestHeadersArePerRequest(t *testing.T) {
 
 func TestBaseClient_DoJSON(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == authMetadataPath {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		var req map[string]string
 		json.Unmarshal(body, &req)
@@ -211,18 +223,34 @@ func (f endpointTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 
 func TestBaseClientValidatesEndpointBeforeAuthentication(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		url     string
-		skip    bool
-		wantErr bool
+		name          string
+		url           string
+		skip          bool
+		wantErr       bool
+		loginEndpoint string
 	}{
-		{"trusted", "https://cluster.kusto.windows.net", false, false},
-		{"untrusted", "https://custom.example", false, true},
-		{"localhost-lookalike", "https://localhost.example", false, true},
-		{"explicit-bypass", "https://custom.example", true, false},
+		{"trusted", "https://cluster.kusto.windows.net", false, false, ""},
+		{"trusted-http", "http://cluster.kusto.windows.net", false, true, ""},
+		{"trusted-http-bypass", "http://cluster.kusto.windows.net", true, true, ""},
+		{"custom-http-bypass", "http://custom.example", true, true, ""},
+		{"non-loopback-ip", "https://192.0.2.1", false, true, ""},
+		{"ipv6-zone", "https://[2001:db8::1%25.attacker.kusto.windows.net]", false, true, ""},
+		{"localhost-http", "http://localhost", false, true, ""},
+		{"loopback-http", "http://127.0.0.2", false, true, ""},
+		{"untrusted", "https://custom.example", false, true, ""},
+		{"localhost-lookalike", "https://localhost.example", false, true, ""},
+		{"explicit-bypass", "https://custom.example", true, false, ""},
+		{"government-cloud", "https://cluster.kusto.usgovcloudapi.net", false, false, "https://login.microsoftonline.us"},
+		{"government-in-public-cloud", "https://public-login.kusto.usgovcloudapi.net", false, true, ""},
+		{"public-in-government-cloud", "https://wrong-cloud.kusto.windows.net", false, true, "https://login.microsoftonline.us"},
+		{"unknown-cloud", "https://unknown-cloud.kusto.windows.net", false, true, "https://unknown.example"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var tokenCalled, transportCalled bool
+			loginEndpoint := tc.loginEndpoint
+			if loginEndpoint == "" {
+				loginEndpoint = "https://login.microsoftonline.com"
+			}
 			client := NewBaseClient(
 				func(context.Context) (string, error) {
 					tokenCalled = true
@@ -230,6 +258,14 @@ func TestBaseClientValidatesEndpointBeforeAuthentication(t *testing.T) {
 				}, nil,
 				WithSkipSecurityChecks(tc.skip),
 				WithHTTPClient(&http.Client{Transport: endpointTransport(func(req *http.Request) (*http.Response, error) {
+					if req.URL.Path == authMetadataPath {
+						if req.Header.Get("Authorization") != "" {
+							t.Error("metadata request must not carry a token")
+						}
+						return &http.Response{StatusCode: http.StatusOK,
+							Body:    io.NopCloser(strings.NewReader(`{"AzureAD":{"LoginEndpoint":"` + loginEndpoint + `"}}`)),
+							Request: req}, nil
+					}
 					transportCalled = true
 					assertHeader(t, req.Header, "Authorization", "Bearer token")
 					return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
