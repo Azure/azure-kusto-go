@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added the `azkustoingestv2` module (1.0.0-preview) for queued ingestion through the Kusto Data Management (DM) REST API, alongside direct streaming and managed streaming with queued fallback. Supports local files, readers, existing blob sources, ingestion options, and queued-operation status tracking.
+
 ### Fixed
 
 - Query and management request bodies are no longer built in a pooled buffer. `http.Client.Do` can return before the transport has finished sending the body (an early response, an error, a cancelled context), and the buffer, already back in the pool, could be reset and refilled by the next request while still being sent: a data race that could send one request with another's body.
