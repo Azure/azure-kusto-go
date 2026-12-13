@@ -100,8 +100,11 @@ func TryConvert[T any](holder interface{}, p *pointerValue[T], v reflect.Value) 
 		return true
 	}
 
-	if reflect.TypeOf(*p.value).ConvertibleTo(t) {
-		v.Set(reflect.ValueOf(*p.value).Convert(t))
+	if src := reflect.ValueOf(*p.value); src.Type().ConvertibleTo(t) {
+		if changesInteger(src, v) {
+			return false
+		}
+		v.Set(src.Convert(t))
 		return true
 	}
 
@@ -120,6 +123,24 @@ func TryConvert[T any](holder interface{}, p *pointerValue[T], v reflect.Value) 
 		return true
 	}
 
+	return false
+}
+
+// changesInteger reports whether storing the integer src in a string or integer dst would change its value. reflect
+// allows these conversions: an integer becomes a string holding one code point, and loses its high bits or its sign
+// in a narrower or unsigned type. Float destinations are not checked and may round large values.
+func changesInteger(src, dst reflect.Value) bool {
+	if !src.CanInt() {
+		return false
+	}
+	switch {
+	case dst.Kind() == reflect.String:
+		return true
+	case dst.CanInt():
+		return dst.OverflowInt(src.Int())
+	case dst.CanUint():
+		return src.Int() < 0 || dst.OverflowUint(uint64(src.Int()))
+	}
 	return false
 }
 
