@@ -267,7 +267,17 @@ func sanitizeBlobURL(blobPath string) string {
 	if err != nil {
 		return blobPath
 	}
+	escapedPath := u.EscapedPath()
+	if u.RawQuery == "" {
+		escapedPath, _, _ = strings.Cut(escapedPath, ";")
+	}
+	// EscapedPath yields valid escapes; split authentication before decoding filename characters.
+	u.Path, _ = url.PathUnescape(escapedPath)
+	u.RawPath = escapedPath
 	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
 	return u.String()
 }
 

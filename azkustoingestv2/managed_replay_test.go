@@ -217,7 +217,7 @@ func TestManagedStreamingReplaysPayload(t *testing.T) {
 			p := &managedReplayPolicy{ManagedStreamingPolicy: policy.NewDefaultManagedStreamingPolicy(
 				policy.WithPolicyRetryPolicy(ingestoptions.NewSimpleRetryPolicy(0, 2)),
 			)}
-			client, err := NewManagedStreamingClient(server.URL, server.URL,
+			client, err := NewManagedStreamingClient(server.URL,
 				WithHTTPClient(server.Client()), withManagedStreamingPolicy(p))
 			if err != nil {
 				t.Fatal(err)
@@ -285,7 +285,7 @@ func TestManagedStreamingReadFailureDoesNotSubmit(t *testing.T) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer server.Close()
-	client, err := NewManagedStreamingClient(server.URL, server.URL)
+	client, err := NewManagedStreamingClient(server.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -321,7 +321,7 @@ func TestManagedStreamingCancellationDoesNotFallBack(t *testing.T) {
 				w.WriteHeader(http.StatusInternalServerError)
 			}))
 			defer server.Close()
-			client, err := NewManagedStreamingClient(server.URL, server.URL)
+			client, err := NewManagedStreamingClient(server.URL)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -576,7 +576,7 @@ func TestManagedBlobSizeRouting(t *testing.T) {
 				return &http.Response{StatusCode: status, Header: headers,
 					Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 			})}
-			client, err := NewManagedStreamingClient("https://ingest-test.kusto.windows.net", "https://test.kusto.windows.net",
+			client, err := NewManagedStreamingClient("https://test.kusto.windows.net",
 				WithHTTPClient(httpClient),
 				WithTokenProvider(func(context.Context) (string, error) { return "kusto-token", nil }))
 			if err != nil {
@@ -656,7 +656,7 @@ func TestManagedBlobSizeFetchFailuresDoNotIngest(t *testing.T) {
 				return &http.Response{StatusCode: status, Header: make(http.Header),
 					Body: http.NoBody, Request: r}, nil
 			})}
-			client, err := NewManagedStreamingClient("https://ingest-test.kusto.windows.net", "https://test.kusto.windows.net",
+			client, err := NewManagedStreamingClient("https://test.kusto.windows.net",
 				WithHTTPClient(httpClient))
 			if err != nil {
 				t.Fatal(err)

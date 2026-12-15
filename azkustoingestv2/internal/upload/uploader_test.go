@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -552,7 +553,15 @@ func TestUploadHTTPRetryPreservesSource(t *testing.T) {
 				blocks := make(map[string][]byte)
 				appends := make(map[int64][]byte)
 				var uploaded []byte
+				var uploadPath string
 				u.clientOptions.Transport = uploadTransportFunc(func(req *http.Request) (*http.Response, error) {
+					mu.Lock()
+					if uploadPath == "" {
+						uploadPath = req.URL.Path
+					} else if req.URL.Path != uploadPath {
+						t.Errorf("HTTP retry changed the upload path: got %q, want %q", req.URL.Path, uploadPath)
+					}
+					mu.Unlock()
 					if req.Body != nil {
 						defer req.Body.Close()
 					}
@@ -669,7 +678,17 @@ func TestUploadStorageErrorsCycleContainers(t *testing.T) {
 					const payload = "name\nAlice\n"
 					requests := make(chan uploadRequest, 16)
 					var failures atomic.Int32
+					var nameMu sync.Mutex
+					var uploadName string
 					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						nameMu.Lock()
+						name := path.Base(r.URL.Path)
+						if uploadName == "" {
+							uploadName = name
+						} else if name != uploadName {
+							t.Errorf("container retry changed the upload name: got %q, want %q", name, uploadName)
+						}
+						nameMu.Unlock()
 						dataRequest := method == ingestoptions.UploadMethodStorage || r.URL.Query().Get("action") == "append"
 						if dataRequest && (!recover || strings.HasPrefix(r.URL.Path, "/first/")) {
 							if _, err := io.Copy(io.Discard, r.Body); err != nil {

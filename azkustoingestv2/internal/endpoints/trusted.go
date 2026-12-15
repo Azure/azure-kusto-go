@@ -145,7 +145,8 @@ func (e *KustoTrustedEndpoints) ValidateEndpoint(hostname string, skipSecurityCh
 // ValidateEndpointTransport prevents bearer tokens from being sent over HTTP.
 func ValidateEndpointTransport(rawURL string, authorizationRequired bool) error {
 	u, err := url.Parse(rawURL)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil {
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil ||
+		(strings.Contains(u.Hostname(), ":") && !strings.HasPrefix(u.Host, "[")) {
 		return ingestoptions.NewIngestClientError("invalid Kusto endpoint URL", err, true)
 	}
 	if u.Scheme != "https" && authorizationRequired {

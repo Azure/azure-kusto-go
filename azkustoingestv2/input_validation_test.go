@@ -45,7 +45,7 @@ func newInputValidationClient(t *testing.T, mode string, calls *atomic.Int32) so
 	case "streaming":
 		client, err = NewStreamingClient("https://localhost", options...)
 	case "managed":
-		client, err = NewManagedStreamingClient("https://localhost", "https://localhost", options...)
+		client, err = NewManagedStreamingClient("https://localhost", options...)
 	default:
 		t.Fatalf("unknown client mode %q", mode)
 	}

@@ -87,8 +87,7 @@ func TestIngestionLogsDoNotExposeBlobCredentials(t *testing.T) {
 				case "managed":
 					opts = append(opts, withManagedStreamingPolicy(policy.NewDefaultManagedStreamingPolicy(
 						policy.WithPolicyRetryPolicy(ingestoptions.NewSimpleRetryPolicy(0, 1)))))
-					c, err := NewManagedStreamingClient("https://ingest-cluster.kusto.windows.net",
-						"https://cluster.kusto.windows.net", opts...)
+					c, err := NewManagedStreamingClient("https://cluster.kusto.windows.net", opts...)
 					if err != nil {
 						t.Fatal(err)
 					}

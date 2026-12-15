@@ -322,14 +322,14 @@ func (s *StreamSource) GenerateBlobName() string {
 	return GenerateBlobName(s)
 }
 
-// GenerateBlobName builds an upload name using the source's effective format and compression.
+// GenerateBlobName builds a fresh upload name using the source's effective format and compression.
 func GenerateBlobName(source LocalSource) string {
 	effectiveCompression := source.CompressionType()
 	if source.ShouldCompress() {
 		effectiveCompression = CompressionGZip
 	}
 	ext := effectiveCompression.Extension()
-	return fmt.Sprintf("%s_%s%s", sanitizeUUID(source.SourceID()), string(source.Format()), ext)
+	return fmt.Sprintf("%s_%s_%s%s", sanitizeUUID(source.SourceID()), sanitizeUUID(uuid.New()), string(source.Format()), ext)
 }
 
 func (s *StreamSource) Close() error {

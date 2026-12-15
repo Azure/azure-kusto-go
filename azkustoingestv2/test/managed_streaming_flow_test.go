@@ -29,7 +29,8 @@ func newTestManagedClient(t *testing.T, engineHandler, dmHandler http.HandlerFun
 	dmSrv := newQueuedTestServer(t, dmHandler)
 
 	managed, err := azkustoingestv2.NewManagedStreamingClient(
-		dmSrv.URL, engineSrv.URL,
+		engineSrv.URL,
+		azkustoingestv2.WithDMURL(dmSrv.URL),
 		azkustoingestv2.WithHTTPClient(engineSrv.Client()),
 		azkustoingestv2.WithTokenProvider(func(ctx context.Context) (string, error) { return "token", nil }),
 		azkustoingestv2.WithClientDetails(ingestoptions.NewClientDetails("test", "user", "1.0")),
@@ -249,7 +250,8 @@ func TestManagedStreaming_PermanentError_DoesNotBypassNextStreamingRequest(t *te
 	defer dmSrv.Close()
 
 	managed, err := azkustoingestv2.NewManagedStreamingClient(
-		dmSrv.URL, engineDisabledSrv.URL,
+		engineDisabledSrv.URL,
+		azkustoingestv2.WithDMURL(dmSrv.URL),
 		azkustoingestv2.WithHTTPClient(engineDisabledSrv.Client()),
 		azkustoingestv2.WithTokenProvider(func(ctx context.Context) (string, error) { return "token", nil }),
 	)
@@ -293,7 +295,7 @@ func TestManagedStreaming_EmptyFields_Rejected(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			managed, err := azkustoingestv2.NewManagedStreamingClient(
-				"https://ingest-cluster.kusto.windows.net", "https://cluster.kusto.windows.net")
+				"https://cluster.kusto.windows.net")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -318,7 +320,7 @@ func TestManagedStreaming_GetOperationSummary_DelegatesBasedOnKind(t *testing.T)
 	t.Run("streaming_returns_empty", func(t *testing.T) {
 		t.Parallel()
 		managed, err := azkustoingestv2.NewManagedStreamingClient(
-			"https://ingest-cluster.kusto.windows.net", "https://cluster.kusto.windows.net")
+			"https://cluster.kusto.windows.net")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -346,7 +348,7 @@ func TestManagedStreaming_GetOperationSummary_DelegatesBasedOnKind(t *testing.T)
 		}))
 		defer srv.Close()
 
-		managed, err := azkustoingestv2.NewManagedStreamingClient(srv.URL, srv.URL)
+		managed, err := azkustoingestv2.NewManagedStreamingClient(srv.URL)
 		if err != nil {
 			t.Fatal(err)
 		}

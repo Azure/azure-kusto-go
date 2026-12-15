@@ -40,16 +40,21 @@ func TestQueuedSubmitRetryClassification(t *testing.T) {
 		permanent bool
 	}{
 		{"transient-service", 503, `{"error":{"code":"Busy","@permanent":false}}`, true, false},
+		{"numeric-transient-service", 503, `{"error":{"code":"Busy","@failureCode":12345,"@permanent":false}}`, true, false},
+		{"quoted-transient-service", 503, `{"error":{"code":"Busy","@failureCode":"12345","@permanent":false}}`, true, false},
 		{"explicit-transient-400", 400, `{"error":{"code":"Busy","@permanent":false}}`, true, false},
 		{"throttled-text", 429, "Too many requests", true, false},
 		{"throttled-explicit-permanent", 429, `{"error":{"@permanent":true}}`, true, true},
 		{"unavailable-no-flag", 503, `{"error":{"code":"Busy"}}`, false, false},
 		{"gateway-text", 502, "Bad gateway", false, false},
 		{"explicit-permanent", 503, `{"error":{"@permanent":true}}`, false, true},
+		{"numeric-explicit-permanent", 503, `{"error":{"@failureCode":12345,"@permanent":true}}`, false, true},
+		{"quoted-explicit-permanent", 503, `{"error":{"@failureCode":"12345","@permanent":true}}`, false, true},
 		{"bad-request", 400, `{"error":{"message":"Bad request"}}`, false, true},
 		{"unauthorized", 401, "Unauthorized", false, true},
 		{"request-timeout", 408, "Request timed out", false, false},
 		{"not-found-explicit-transient", 404, `{"error":{"@permanent":false}}`, false, false},
+		{"numeric-not-found-explicit-transient", 404, `{"error":{"@failureCode":12345,"@permanent":false}}`, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var bodies [][]byte
@@ -328,7 +333,8 @@ func TestQueuedSubmitRetriesDoNotRepeatUploads(t *testing.T) {
 						p = forceQueuedStreamingPolicy{p}
 					}
 					opts = append(opts, withManagedStreamingPolicy(p))
-					client, err = NewManagedStreamingClient(services.dm.URL, services.engine.URL, opts...)
+					opts = append(opts, WithDMURL(services.dm.URL))
+					client, err = NewManagedStreamingClient(services.engine.URL, opts...)
 				}
 				if err != nil {
 					t.Fatal(err)
@@ -362,7 +368,7 @@ func TestQueuedSubmitRejectsNilRetryPolicy(t *testing.T) {
 		for _, managed := range []bool{false, true} {
 			var err error
 			if managed {
-				_, err = NewManagedStreamingClient("https://ingest-cluster.kusto.windows.net", "https://cluster.kusto.windows.net",
+				_, err = NewManagedStreamingClient("https://cluster.kusto.windows.net",
 					WithQueuedSubmitRetryPolicy(retryPolicy))
 			} else {
 				_, err = NewQueuedClient("https://ingest-cluster.kusto.windows.net", WithQueuedSubmitRetryPolicy(retryPolicy))

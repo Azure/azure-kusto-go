@@ -234,7 +234,7 @@ func TestStreamingIngest_Compression(t *testing.T) {
 				var client azkustoingestv2.IngestClient = streamingClient
 				if kind == "managed-stream" {
 					managed, err := azkustoingestv2.NewManagedStreamingClient(
-						server.URL, server.URL,
+						server.URL,
 						azkustoingestv2.WithHTTPClient(server.Client()),
 						azkustoingestv2.WithTokenProvider(func(context.Context) (string, error) { return "token", nil }),
 					)

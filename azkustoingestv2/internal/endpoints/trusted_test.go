@@ -153,6 +153,9 @@ func TestValidateEndpointTransport(t *testing.T) {
 		{"https://user@cluster.kusto.windows.net", true, true},
 		{"cluster.kusto.windows.net", false, true},
 		{"https://%", false, true},
+		{"https://cluster.kusto.usgovclouda::::A:", false, true},
+		{"https://2001:db8::1", false, true},
+		{"https://[2001:db8::1]:443", true, false},
 		{"file:///cluster.kusto.windows.net", false, true},
 	} {
 		t.Run(tc.url, func(t *testing.T) {

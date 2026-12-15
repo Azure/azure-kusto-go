@@ -29,7 +29,7 @@ func GetQueryEndpoint(clusterURL string) string {
 
 func correctEndpoint(clusterURL string, ingestion bool) string {
 	u, err := url.Parse(clusterURL)
-	if err != nil || IsReservedHostname(clusterURL) {
+	if err != nil || IsReservedHostname(clusterURL) || ValidateEndpointTransport(clusterURL, false) != nil {
 		return clusterURL
 	}
 	host := u.Hostname()
@@ -38,14 +38,10 @@ func correctEndpoint(clusterURL string, ingestion bool) string {
 		return clusterURL
 	}
 	if ingestion {
-		host = ingestPrefix + host
+		u.Host = ingestPrefix + u.Host
 	} else {
-		host = host[len(ingestPrefix):]
+		u.Host = u.Host[len(ingestPrefix):]
 	}
-	if port := u.Port(); port != "" {
-		host = net.JoinHostPort(host, port)
-	}
-	u.Host = host
 	return u.String()
 }
 

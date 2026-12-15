@@ -6,6 +6,7 @@ package test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"slices"
@@ -476,26 +477,112 @@ func TestQueuedIngest_BlobValidation_FormatMismatch(t *testing.T) {
 func TestQueuedIngest_BlobValidation_DuplicateURLs(t *testing.T) {
 	t.Parallel()
 
-	srv := newQueuedTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Error("server should not be called for validation error")
-	}))
-	defer srv.Close()
+	const blobURL = "https://storage.blob.core.windows.net/container/data.csv"
+	const semicolonURL = "https://storage.blob.core.windows.net/container/data%3Bpart.csv"
+	for _, tc := range []struct {
+		name   string
+		first  string
+		second string
+	}{
+		{"sas-query", blobURL + "?sas=A", blobURL + "?sas=B"},
+		{"token-suffix", blobURL + ";token=first", blobURL + ";token=second"},
+		{"managed-identity-suffix", blobURL + ";managed_identity=system", blobURL + ";managed_identity=object-id"},
+		{"shared-key-suffix", blobURL + ";YWJjZA%3D%3D", blobURL + ";ZWZnaA%3D%3D"},
+		{"fragments", blobURL + "#first", blobURL + "#second"},
+		{"query-and-fragment", blobURL + "?sas=A#first", blobURL + "?sas=B#second"},
+		{"empty-query", blobURL + "?", blobURL},
+		{"mixed-auth", blobURL + ";token=first", blobURL + "?sas=B"},
+		{"encoded-semicolon-filename", semicolonURL + ";token=first", semicolonURL + ";token=second"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newQueuedTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				t.Error("duplicate sources must not be submitted")
+				if _, err := io.WriteString(w, `{"ingestionOperationId":"unexpected"}`); err != nil {
+					t.Errorf("writing queued response: %v", err)
+				}
+			}))
+			defer srv.Close()
+			client := newTestQueuedClient(t, srv, "token")
+			blobs := []*ingestoptions.BlobSource{
+				mustBlobSource(t, tc.first, ingestoptions.FormatCSV),
+				mustBlobSource(t, tc.second, ingestoptions.FormatCSV),
+			}
 
-	client := newTestQueuedClient(t, srv, "token")
-
-	blobs := []*ingestoptions.BlobSource{
-		mustBlobSource(t, "https://storage/data.csv?sas=A", ingestoptions.FormatCSV),
-		mustBlobSource(t, "https://storage/data.csv?sas=B", ingestoptions.FormatCSV),
+			_, err := client.IngestBlobs(t.Context(), blobs, azkustoingestv2.Database("db"), azkustoingestv2.Table("table"))
+			var clientErr *ingestoptions.IngestClientError
+			if !errors.As(err, &clientErr) || !clientErr.IsPermanent || !strings.Contains(err.Error(), "duplicate") {
+				t.Fatalf("expected a permanent duplicate-source error, got %v", err)
+			}
+			if blobs[0].BlobPath() != tc.first || blobs[1].BlobPath() != tc.second {
+				t.Fatal("duplicate validation changed the original source URIs")
+			}
+		})
 	}
+}
 
-	_, err := client.IngestBlobs(context.Background(), blobs, azkustoingestv2.Database("db"), azkustoingestv2.Table("table"), azkustoingestv2.RequestProperties(&ingestoptions.IngestRequestProperties{
-		Format: ingestoptions.FormatCSV,
-	}))
-	if err == nil {
-		t.Fatal("expected error for duplicate URLs")
-	}
-	if !strings.Contains(err.Error(), "duplicate") {
-		t.Errorf("expected 'duplicate' in error, got %q", err.Error())
+func TestQueuedIngest_BlobValidation_PreservesDistinctSemicolonNames(t *testing.T) {
+	t.Parallel()
+
+	const prefix = "https://storage.blob.core.windows.net/container/"
+	for _, tc := range []struct {
+		name string
+		urls []string
+	}{
+		{"encoded-with-token", []string{
+			prefix + "data%3Bfirst.csv;token=first#one",
+			prefix + "data%3Bsecond.csv;token=second#two",
+		}},
+		{"double-encoded", []string{
+			prefix + "data%253Bfirst.csv;managed_identity=system",
+			prefix + "data%253Bsecond.csv;managed_identity=system",
+		}},
+		{"literal-with-sas", []string{
+			prefix + "data;first.csv?sig=first#one",
+			prefix + "data;second.csv?sig=second#two",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var submitted []string
+			srv := newQueuedTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request struct {
+					Blobs []struct {
+						URL string `json:"url"`
+					} `json:"blobs"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Errorf("decoding queued request: %v", err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				for _, blob := range request.Blobs {
+					submitted = append(submitted, blob.URL)
+				}
+				if _, err := io.WriteString(w, `{"ingestionOperationId":"accepted"}`); err != nil {
+					t.Errorf("writing queued response: %v", err)
+				}
+			}))
+			defer srv.Close()
+			client := newTestQueuedClient(t, srv, "token")
+			blobs := make([]*ingestoptions.BlobSource, len(tc.urls))
+			for i, uri := range tc.urls {
+				blobs[i] = mustBlobSource(t, uri, ingestoptions.FormatCSV)
+			}
+			response, err := client.IngestBlobs(t.Context(), blobs, azkustoingestv2.Database("db"), azkustoingestv2.Table("table"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if response.Kind != ingestoptions.IngestKindQueued || response.Response.OperationID != "accepted" {
+				t.Fatalf("unexpected ingestion response: %+v", response)
+			}
+			if !slices.Equal(submitted, tc.urls) {
+				t.Fatalf("submitted URIs = %q, want original URIs %q", submitted, tc.urls)
+			}
+			for i, blob := range blobs {
+				if blob.BlobPath() != tc.urls[i] {
+					t.Fatal("ingestion changed the original source URI")
+				}
+			}
+		})
 	}
 }
 

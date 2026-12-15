@@ -164,7 +164,7 @@ func TestUploadShutdown(t *testing.T) {
 									if scenario.mode == "managed-queued" {
 										options = append(options, withManagedStreamingPolicy(forceQueuedStreamingPolicy{policy.NewDefaultManagedStreamingPolicy()}))
 									}
-									client, err = NewManagedStreamingClient("https://localhost", "https://localhost", options...)
+									client, err = NewManagedStreamingClient("https://localhost", options...)
 								}
 								if err != nil {
 									t.Fatal(err)
@@ -301,7 +301,7 @@ func newReaderCancellationClient(t *testing.T, mode string, method ingestoptions
 		if mode == "managed-queued" {
 			options = append(options, withManagedStreamingPolicy(forceQueuedStreamingPolicy{policy.NewDefaultManagedStreamingPolicy()}))
 		}
-		client, err = NewManagedStreamingClient("https://localhost", "https://localhost", options...)
+		client, err = NewManagedStreamingClient("https://localhost", options...)
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -976,7 +976,7 @@ func TestFactoryClientCloseReleasesOwnedResources(t *testing.T) {
 			var client sourceIngestClient
 			var queued *QueuedIngestClient
 			if managed {
-				c, err := NewManagedStreamingClient("https://ingest-cluster.kusto.windows.net", "https://cluster.kusto.windows.net")
+				c, err := NewManagedStreamingClient("https://cluster.kusto.windows.net")
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -14,12 +14,12 @@ import (
 
 // OneAPIError represents a Kusto OneAPI-style error response.
 type OneAPIError struct {
-	Code          string `json:"code"`
-	Message       string `json:"message"`
-	Type          string `json:"@type"`
-	DetailMessage string `json:"@message"`
-	FailureCode   string `json:"@failureCode"`
-	IsPermanent   *bool  `json:"@permanent"`
+	Code          string      `json:"code"`
+	Message       string      `json:"message"`
+	Type          string      `json:"@type"`
+	DetailMessage string      `json:"@message"`
+	FailureCode   json.Number `json:"@failureCode"`
+	IsPermanent   *bool       `json:"@permanent"`
 }
 
 // oneAPIErrorEnvelope wraps the error field in the response.
@@ -90,7 +90,7 @@ func oneAPIToIngestError(statusCode int, e *OneAPIError) error {
 		Message:        message,
 		HTTPStatusCode: statusCode,
 		IsPermanent:    isPermanent,
-		FailureCode:    parseFailureCode(e.FailureCode),
+		FailureCode:    parseFailureCode(e.FailureCode.String()),
 		FailureSubCode: failureSubCode(statusCode),
 	}
 	if isPermanent {

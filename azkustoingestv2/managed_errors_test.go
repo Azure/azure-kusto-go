@@ -5,6 +5,7 @@ package azkustoingestv2
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -45,6 +46,8 @@ func TestManagedStreamingRetriesHTTPTransientErrors(t *testing.T) {
 		{"throttle-without-json", 429, "Too many requests", policy.ErrorCategoryThrottled},
 		{"server-error-without-json", 500, "Internal Server Error", policy.ErrorCategoryOther},
 		{"unavailable-with-conflicting-service-code", 503, `{"error":{"code":"Unavailable","message":"Try later","@failureCode":"429"}}`, policy.ErrorCategoryOther},
+		{"numeric-unavailable-with-conflicting-service-code", 503, `{"error":{"code":"Unavailable","message":"Try later","@failureCode":429}}`, policy.ErrorCategoryOther},
+		{"numeric-transient-client-error", 400, `{"error":{"code":"Retry","message":"Try later","@failureCode":12345,"@permanent":false}}`, policy.ErrorCategoryOther},
 		{"request-timeout", 408, "Request timed out", policy.ErrorCategoryOther},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -69,7 +72,7 @@ func TestManagedStreamingRetriesHTTPTransientErrors(t *testing.T) {
 			p := &managedErrorPolicy{ManagedStreamingPolicy: policy.NewDefaultManagedStreamingPolicy(
 				policy.WithPolicyRetryPolicy(ingestoptions.NewSimpleRetryPolicy(0, 2)),
 			)}
-			client, err := NewManagedStreamingClient(server.URL, server.URL, withManagedStreamingPolicy(p))
+			client, err := NewManagedStreamingClient(server.URL, withManagedStreamingPolicy(p))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -99,14 +102,19 @@ func TestManagedStreamingReturnsPermanentErrorsWithoutFallback(t *testing.T) {
 		status         int
 		body           string
 		firstTransient bool
+		failureCode    int
 	}{
-		{"forbidden", http.StatusForbidden, "Forbidden", false},
-		{"schema", http.StatusBadRequest, `{"error":{"code":"BadRequest","message":"incompatible schema","@permanent":true}}`, false},
-		{"streaming-disabled", http.StatusBadRequest, `{"error":{"code":"BadRequest","message":"streaming ingestion is disabled","@permanent":true}}`, false},
-		{"payload-too-large", http.StatusRequestEntityTooLarge, "Payload too large", false},
-		{"explicit-permanent-service-error", http.StatusServiceUnavailable, `{"error":{"code":"Rejected","@permanent":true}}`, false},
-		{"explicit-permanent-throttle", http.StatusTooManyRequests, `{"error":{"code":"Rejected","@permanent":true}}`, false},
-		{"transient-then-permanent", http.StatusBadRequest, `{"error":{"code":"BadRequest","message":"incompatible schema","@permanent":true}}`, true},
+		{"forbidden", http.StatusForbidden, "Forbidden", false, 0},
+		{"schema", http.StatusBadRequest, `{"error":{"code":"BadRequest","message":"incompatible schema","@permanent":true}}`, false, 0},
+		{"streaming-disabled", http.StatusBadRequest, `{"error":{"code":"BadRequest","message":"streaming ingestion is disabled","@permanent":true}}`, false, 0},
+		{"payload-too-large", http.StatusRequestEntityTooLarge, "Payload too large", false, 0},
+		{"explicit-permanent-service-error", http.StatusServiceUnavailable, `{"error":{"code":"Rejected","@permanent":true}}`, false, 0},
+		{"explicit-permanent-throttle", http.StatusTooManyRequests, `{"error":{"code":"Rejected","@permanent":true}}`, false, 0},
+		{"transient-then-permanent", http.StatusBadRequest, `{"error":{"code":"BadRequest","message":"incompatible schema","@permanent":true}}`, true, 0},
+		{"numeric-permanent-service-error", http.StatusServiceUnavailable, `{"error":{"code":"Rejected","@failureCode":12345,"@permanent":true}}`, false, 12345},
+		{"quoted-permanent-service-error", http.StatusServiceUnavailable, `{"error":{"code":"Rejected","@failureCode":"12345","@permanent":true}}`, false, 12345},
+		{"numeric-permanent-throttle", http.StatusTooManyRequests, `{"error":{"code":"Rejected","@failureCode":12345,"@permanent":true}}`, false, 12345},
+		{"transient-then-numeric-permanent", http.StatusServiceUnavailable, `{"error":{"code":"Rejected","@failureCode":12345,"@permanent":true}}`, true, 12345},
 	} {
 		for _, blob := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/blob=%v", tc.name, blob), func(t *testing.T) {
@@ -132,7 +140,7 @@ func TestManagedStreamingReturnsPermanentErrorsWithoutFallback(t *testing.T) {
 				p := &managedErrorPolicy{ManagedStreamingPolicy: policy.NewDefaultManagedStreamingPolicy(
 					policy.WithPolicyRetryPolicy(ingestoptions.NewSimpleRetryPolicy(0, 3)),
 				)}
-				client, err := NewManagedStreamingClient(server.URL, server.URL, withManagedStreamingPolicy(p))
+				client, err := NewManagedStreamingClient(server.URL, withManagedStreamingPolicy(p))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -154,6 +162,12 @@ func TestManagedStreamingReturnsPermanentErrorsWithoutFallback(t *testing.T) {
 					response, err := client.ingestSource(ctx, "db", "table", source, nil)
 					if response != nil || err == nil || !isPermError(err) || extractStatusCode(err) != tc.status {
 						t.Fatalf("expected original permanent HTTP %d error, got response=%v err=%v", tc.status, response, err)
+					}
+					if tc.failureCode != 0 {
+						var rejected *ingestoptions.IngestRequestError
+						if !errors.As(err, &rejected) || rejected.FailureCode != tc.failureCode {
+							t.Fatalf("permanent streaming error lost service code %d: %v", tc.failureCode, err)
+						}
 					}
 					if len(p.failures) == 0 || err != p.failures[len(p.failures)-1].Err {
 						t.Fatalf("original streaming error was not returned: %v", err)
@@ -184,6 +198,7 @@ func TestManagedStreamingAttemptsStreamingAfterQueuedFallback(t *testing.T) {
 		{"throttled", http.StatusTooManyRequests, "Too many requests"},
 		{"table-configuration", http.StatusServiceUnavailable, "incompatible update policy"},
 		{"streaming-off", http.StatusServiceUnavailable, "streaming ingestion is disabled"},
+		{"explicit-transient-client-error", http.StatusBadRequest, "Try later"},
 	} {
 		for _, blob := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/blob=%t", tc.name, blob), func(t *testing.T) {
@@ -198,7 +213,7 @@ func TestManagedStreamingAttemptsStreamingAfterQueuedFallback(t *testing.T) {
 					case "/v1/rest/ingest/db/table":
 						if attempts.Add(1) <= 2 {
 							w.WriteHeader(tc.status)
-							_, _ = fmt.Fprintf(w, `{"error":{"code":"Transient","message":%q,"@permanent":false}}`, tc.message)
+							_, _ = fmt.Fprintf(w, `{"error":{"code":"Transient","message":%q,"@failureCode":12345,"@permanent":false}}`, tc.message)
 							return
 						}
 						_, _ = io.WriteString(w, `{}`)
@@ -229,7 +244,7 @@ func TestManagedStreamingAttemptsStreamingAfterQueuedFallback(t *testing.T) {
 				defer server.Close()
 				p := policy.NewDefaultManagedStreamingPolicy(
 					policy.WithPolicyRetryPolicy(ingestoptions.NewSimpleRetryPolicy(0, 2)))
-				client, err := NewManagedStreamingClient(server.URL, server.URL, withManagedStreamingPolicy(p))
+				client, err := NewManagedStreamingClient(server.URL, withManagedStreamingPolicy(p))
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -88,7 +88,8 @@ func (c *mockIngestServices) newClient(managed bool, options ...ClientOption) so
 		opts = append(opts, withManagedStreamingPolicy(policy.NewDefaultManagedStreamingPolicy(
 			policy.WithPolicyRetryPolicy(ingestoptions.NewSimpleRetryPolicy(0, 1)),
 		)))
-		managedClient, err := NewManagedStreamingClient(c.dm.URL, c.engine.URL, opts...)
+		opts = append(opts, WithDMURL(c.dm.URL))
+		managedClient, err := NewManagedStreamingClient(c.engine.URL, opts...)
 		if err != nil {
 			c.t.Fatal(err)
 		}

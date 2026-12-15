@@ -150,6 +150,9 @@ func TestSourceBlobNaming(t *testing.T) {
 			}
 			source := ingestoptions.NewStreamSource(nil, tt.format, opts...)
 			blobName := source.GenerateBlobName()
+			if next := source.GenerateBlobName(); next == blobName {
+				t.Fatalf("separate uploads of the same source reused blob name %q", blobName)
+			}
 			hasGZ := len(blobName) > 3 && blobName[len(blobName)-3:] == ".gz"
 			if tt.expectGZ && !hasGZ {
 				t.Errorf("expected .gz extension in blob name %q", blobName)

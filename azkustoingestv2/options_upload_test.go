@@ -8,6 +8,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	azpolicy "github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
+	"github.com/google/uuid"
 
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/policy"
@@ -28,6 +30,70 @@ import (
 )
 
 type oneLakeCredential struct{}
+
+func TestQueuedUploadsWithSharedSourceID(t *testing.T) {
+	for _, method := range []ingestoptions.UploadMethod{ingestoptions.UploadMethodStorage, ingestoptions.UploadMethodLake} {
+		for _, managed := range []bool{false, true} {
+			for _, file := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/managed=%t/file=%t", method, managed, file), func(t *testing.T) {
+					services := newMockIngestServices(t, method)
+					client := services.newClient(managed)
+					sourceID := uuid.New()
+					payloads := []string{"name\nAlice\n", "name\nBob\n"}
+					for _, payload := range payloads {
+						options := []FileOption{Database("db"), Table("table"),
+							IngestionMappingRef("CSVMapping", CSV), WithSourceID(sourceID)}
+						var response *ingestoptions.ExtendedIngestResponse
+						var err error
+						if file {
+							name := filepath.Join(t.TempDir(), "data.csv")
+							if err := os.WriteFile(name, []byte(payload), 0600); err != nil {
+								t.Fatal(err)
+							}
+							response, err = client.FromFile(t.Context(), name, options...)
+						} else {
+							response, err = client.FromReader(t.Context(), strings.NewReader(payload), options...)
+						}
+						if err != nil {
+							t.Fatal(err)
+						}
+						if response.Kind != ingestoptions.IngestKindQueued {
+							t.Fatalf("ingestion kind = %v, want queued", response.Kind)
+						}
+					}
+
+					services.mu.Lock()
+					defer services.mu.Unlock()
+					if len(services.submissions) != len(payloads) || len(services.blobs) != len(payloads) {
+						t.Fatalf("separate uploads were not retained: submissions=%d blobs=%d",
+							len(services.submissions), len(services.blobs))
+					}
+					urls := make(map[string]bool)
+					for i, submission := range services.submissions {
+						blob := submission.Blobs[0]
+						if blob.SourceID != sourceID.String() || urls[blob.URL] {
+							t.Fatalf("upload lost its correlation ID or reused another URL: %+v", blob)
+						}
+						urls[blob.URL] = true
+						u, err := url.Parse(blob.URL)
+						if err != nil {
+							t.Fatal(err)
+						}
+						reader, err := gzip.NewReader(bytes.NewReader(services.blobs[u.Path].data))
+						if err != nil {
+							t.Fatal(err)
+						}
+						data, err := io.ReadAll(reader)
+						_ = reader.Close()
+						if err != nil || string(data) != payloads[i] {
+							t.Fatalf("upload %d was overwritten: data=%q err=%v", i, data, err)
+						}
+					}
+				})
+			}
+		}
+	}
+}
 
 func TestClientRejectsZeroUploadConcurrency(t *testing.T) {
 	for _, tc := range []struct {
@@ -38,8 +104,7 @@ func TestClientRejectsZeroUploadConcurrency(t *testing.T) {
 			return NewQueuedClient("https://cluster.kusto.windows.net", WithMaxConcurrency(0))
 		}},
 		{"managed", func() (io.Closer, error) {
-			return NewManagedStreamingClient("https://cluster.kusto.windows.net",
-				"https://cluster.kusto.windows.net", WithMaxConcurrency(0))
+			return NewManagedStreamingClient("https://cluster.kusto.windows.net", WithMaxConcurrency(0))
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -162,7 +227,7 @@ func TestClientUploadsToOneLakeBeforeQueuedIngestion(t *testing.T) {
 			var client sourceIngestClient
 			if tc.managed {
 				p := forceQueuedStreamingPolicy{policy.NewDefaultManagedStreamingPolicy()}
-				managedClient, err := NewManagedStreamingClient(server.URL, server.URL, append(opts, withManagedStreamingPolicy(p))...)
+				managedClient, err := NewManagedStreamingClient(server.URL, append(opts, withManagedStreamingPolicy(p))...)
 				if err != nil {
 					t.Fatal(err)
 				}

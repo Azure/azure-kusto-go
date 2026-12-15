@@ -58,7 +58,11 @@ func TestManagedStreamingIngestion(t *testing.T) {
 					Timeout:   30 * time.Second,
 				}))
 			}
-			client, err := azkustoingestv2.NewManagedStreamingClient(env.dmURL, env.engineURL, env.options...)
+			options := append([]azkustoingestv2.ClientOption(nil), env.options...)
+			if os.Getenv("DM_CONNECTION_STRING") != "" {
+				options = append(options, azkustoingestv2.WithDMURL(env.dmURL))
+			}
+			client, err := azkustoingestv2.NewManagedStreamingClient(env.engineURL, options...)
 			if err != nil {
 				t.Fatal(utils.SafeError(err))
 			}

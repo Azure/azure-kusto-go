@@ -70,7 +70,7 @@ func TestEmptyUploadDoesNotSubmitQueuedRequest(t *testing.T) {
 					var err error
 					if managed {
 						p := forceQueuedStreamingPolicy{policy.NewDefaultManagedStreamingPolicy()}
-						client, err = NewManagedStreamingClient(server.URL, server.URL,
+						client, err = NewManagedStreamingClient(server.URL,
 							append(opts, withManagedStreamingPolicy(p))...)
 					} else {
 						client, err = NewQueuedClient(server.URL, opts...)

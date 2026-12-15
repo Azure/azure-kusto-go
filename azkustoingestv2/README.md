@@ -86,8 +86,7 @@ prefix to choose streaming or queued ingestion.
 
 ```go
 client, err := azkustoingestv2.NewManagedStreamingClient(
-    "https://ingest-mycluster.kusto.windows.net",  // DM URL
-    "https://mycluster.kusto.windows.net",          // Engine URL
+    "https://mycluster.kusto.windows.net", // Engine or DM URL
     azkustoingestv2.WithTokenProvider(myTokenProvider),
 )
 if err != nil {
@@ -586,12 +585,15 @@ return an error rather than retrying with partially consumed data.
 
 Client factories correct endpoint hostnames by default, like `azkustoingest`:
 queued clients add `ingest-`, streaming clients remove it, and managed clients
-correct both URLs to their respective roles. For example,
-`NewManagedStreamingClient(clusterURL, clusterURL)` derives the DM endpoint from
-the same Engine URL. Correction also applies to `WithDMURL` and `WithEngineURL`
-overrides. Ports, paths, and query strings are preserved; localhost, IP, and onebox
-development endpoints are unchanged. Use `WithoutEndpointCorrection()` to preserve
-the supplied URLs exactly. This option does not disable trusted-host validation.
+derive both roles from one Engine or DM URL:
+`NewManagedStreamingClient(clusterURL, opts...)`. Correction also applies to
+optional `WithDMURL` and `WithEngineURL` overrides for custom endpoint roles.
+Ports, paths, and query strings are preserved; localhost, IP, and onebox development
+endpoints are unchanged. Use `WithoutEndpointCorrection()` to preserve the supplied
+URLs exactly; a managed client then uses the same URL for both roles unless
+overridden. Required endpoints must be nonblank after options are applied, and
+invalid endpoints fail client construction. These options do not disable
+trusted-host validation.
 
 Kusto API endpoints are validated against the SDK's trusted-host rules by default.
 Localhost and IP endpoints remain supported for development.
@@ -625,7 +627,7 @@ azkustoingestv2.NewQueuedClient(dmURL,
 | `WithQueuedSubmitRetryPolicy` | Safe queued DM submission retries, including managed fallback. Default two retries (three attempts), ten seconds apart plus jitter; zero retries disables. Does not retry uploads or status polling. |
 | `WithConfigRefreshInterval` | Requested configuration refresh interval; default one hour. Advertised resource expiry may require earlier refresh. |
 | `WithHTTPClient` | Custom HTTP client/transport for API and upload calls, including instrumentation. |
-| `WithDMURL`, `WithEngineURL` | Override the corresponding constructor endpoint; normal correction/validation still apply. |
+| `WithDMURL`, `WithEngineURL` | Override an endpoint role; managed clients otherwise derive both roles from their single cluster URL. Normal correction/validation still apply. |
 | `WithoutEndpointCorrection` | Preserve supplied engine/DM endpoint roles; trusted-endpoint validation remains enabled. |
 | `WithSkipSecurityChecks` | Default false. Disables SDK hostname trust checks for a trusted custom endpoint, not TLS verification. |
 | `WithClientDetails` | Override application/user/version tracing metadata. Do not put credentials in tracing metadata. |

@@ -13,7 +13,6 @@
 // Usage:
 //
 //	export KUSTO_ENDPOINT="https://mycluster.kusto.windows.net"
-//	export KUSTO_DM_ENDPOINT="https://ingest-mycluster.kusto.windows.net"
 //	export KUSTO_DATABASE="mydb"
 //	export KUSTO_TABLE="mytable"
 //	export KUSTO_TOKEN="eyJ0eX..."
@@ -34,7 +33,6 @@ import (
 
 func main() {
 	endpoint := mustEnv("KUSTO_ENDPOINT")
-	dmEndpoint := mustEnv("KUSTO_DM_ENDPOINT")
 	database := mustEnv("KUSTO_DATABASE")
 	table := mustEnv("KUSTO_TABLE")
 	token := mustEnv("KUSTO_TOKEN")
@@ -42,10 +40,9 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
-	// Create managed streaming client — needs both DM and Engine URLs
+	// Derive the streaming and queued endpoints from one cluster URL.
 	client, err := azkustoingestv2.NewManagedStreamingClient(
-		dmEndpoint, // Data Management endpoint (for queued fallback)
-		endpoint,   // Engine endpoint (for streaming)
+		endpoint,
 		azkustoingestv2.WithTokenProvider(staticTokenProvider(token)),
 	)
 	if err != nil {

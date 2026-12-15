@@ -271,7 +271,7 @@ func TestFileMethodsResolveDestination(t *testing.T) {
 			case "streaming":
 				client, err = NewStreamingClient(server.URL, options...)
 			case "managed":
-				client, err = NewManagedStreamingClient(server.URL, server.URL, options...)
+				client, err = NewManagedStreamingClient(server.URL, options...)
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -739,7 +739,7 @@ func TestManagedFallbackResolvesFormatWithNilProperties(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	client, err := NewManagedStreamingClient(server.URL, server.URL,
+	client, err := NewManagedStreamingClient(server.URL,
 		withManagedStreamingPolicy(policy.NewDefaultManagedStreamingPolicy(
 			policy.WithPolicyRetryPolicy(ingestoptions.NewSimpleRetryPolicy(0, 1)),
 		)))

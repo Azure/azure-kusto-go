@@ -5,6 +5,7 @@ package azkustoingestv2
 
 import (
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -164,6 +165,9 @@ func NewQueuedClient(dmURL string, opts ...ClientOption) (*QueuedIngestClient, e
 	for _, opt := range opts {
 		opt(cfg)
 	}
+	if strings.TrimSpace(cfg.DMURL) == "" {
+		return nil, ingestoptions.NewIngestClientError("DM endpoint cannot be empty", nil, true)
+	}
 	if validation.IsNil(cfg.QueuedSubmitRetryPolicy) {
 		return nil, ingestoptions.NewIngestClientError("queued submit retry policy cannot be nil", nil, true)
 	}
@@ -210,6 +214,9 @@ func NewStreamingClient(engineURL string, opts ...ClientOption) (*StreamingInges
 	for _, opt := range opts {
 		opt(cfg)
 	}
+	if strings.TrimSpace(cfg.EngineURL) == "" {
+		return nil, ingestoptions.NewIngestClientError("Engine endpoint cannot be empty", nil, true)
+	}
 
 	baseClient, err := buildBaseClient(cfg)
 	if err != nil {
@@ -222,14 +229,21 @@ func NewStreamingClient(engineURL string, opts ...ClientOption) (*StreamingInges
 }
 
 // NewManagedStreamingClient creates a new ManagedStreamingIngestClient with the given options.
-// Both dmURL (for queued fallback) and engineURL (for streaming) are required.
-// Each URL is corrected to its respective endpoint role unless WithoutEndpointCorrection is set.
-func NewManagedStreamingClient(dmURL, engineURL string, opts ...ClientOption) (*ManagedStreamingIngestClient, error) {
+// The clusterURL may be an Engine or DM URL; both endpoint roles are derived from it.
+// WithDMURL and WithEngineURL override individual roles. WithoutEndpointCorrection
+// uses the supplied URLs unchanged, so both roles default to clusterURL.
+func NewManagedStreamingClient(clusterURL string, opts ...ClientOption) (*ManagedStreamingIngestClient, error) {
 	cfg := defaultClientConfig()
-	cfg.DMURL = dmURL
-	cfg.EngineURL = engineURL
+	cfg.DMURL = clusterURL
+	cfg.EngineURL = clusterURL
 	for _, opt := range opts {
 		opt(cfg)
+	}
+	if strings.TrimSpace(cfg.DMURL) == "" {
+		return nil, ingestoptions.NewIngestClientError("DM endpoint cannot be empty", nil, true)
+	}
+	if strings.TrimSpace(cfg.EngineURL) == "" {
+		return nil, ingestoptions.NewIngestClientError("Engine endpoint cannot be empty", nil, true)
 	}
 	if validation.IsNil(cfg.QueuedSubmitRetryPolicy) {
 		return nil, ingestoptions.NewIngestClientError("queued submit retry policy cannot be nil", nil, true)

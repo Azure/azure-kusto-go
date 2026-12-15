@@ -365,7 +365,7 @@ General ingestion documentation can be found [here](https://docs.microsoft.com/e
 |---------|---------------------|------------------------|
 | **Queued client** | `azkustoingest.New(connString)` | `azkustoingestv2.NewQueuedClient(dmURL, opts...)` |
 | **Streaming client** | `azkustoingest.NewStreaming(connString)` | `azkustoingestv2.NewStreamingClient(engineURL, opts...)` |
-| **Managed streaming** | `azkustoingest.NewManaged(connString)` | `azkustoingestv2.NewManagedStreamingClient(dmURL, engineURL, opts...)` |
+| **Managed streaming** | `azkustoingest.NewManaged(connString)` | `azkustoingestv2.NewManagedStreamingClient(clusterURL, opts...)` |
 | **Ingest from file** | `in.FromFile(ctx, path, opts...)` | `client.FromFile(ctx, path, opts...)` |
 | **Ingest from blob** | `in.FromFile(ctx, blobURL, opts...)` | `client.FromFile(ctx, blobURL, opts...)` |
 | **Ingest from stream** | `in.FromReader(ctx, reader, opts...)` | `client.FromReader(ctx, reader, opts...)` |
@@ -390,7 +390,7 @@ The `azkustoingestv2` package provides a redesigned ingestion client with:
 |--------|-------------|-------------|
 | Queued | `azkustoingestv2.NewQueuedClient(dmURL, opts...)` | Uploads to blob then queues for batched ingestion. Most reliable for large volumes. |
 | Streaming | `azkustoingestv2.NewStreamingClient(engineURL, opts...)` | Directly streams data into the engine. Fast but limited by size. |
-| Managed Streaming | `azkustoingestv2.NewManagedStreamingClient(dmURL, engineURL, opts...)` | **Recommended.** Selects streaming or queued by size; falls back after exhausted transient streaming retries, not permanent errors. |
+| Managed Streaming | `azkustoingestv2.NewManagedStreamingClient(clusterURL, opts...)` | **Recommended.** Derives both endpoints from one Engine or DM URL. Selects streaming or queued by size; falls back after exhausted transient streaming retries, not permanent errors. |
 
 ##### V2 Creating clients
 
@@ -399,8 +399,7 @@ import "github.com/Azure/azure-kusto-go/azkustoingestv2"
 
 // Managed streaming client (recommended for production)
 client, err := azkustoingestv2.NewManagedStreamingClient(
-    "https://ingest-mycluster.kusto.windows.net",  // DM endpoint
-    "https://mycluster.kusto.windows.net",          // Engine endpoint
+    "https://mycluster.kusto.windows.net", // Engine or DM endpoint
     azkustoingestv2.WithTokenProvider(tokenFunc),
     azkustoingestv2.WithDefaultDatabase("database"),
     azkustoingestv2.WithDefaultTable("table"),
