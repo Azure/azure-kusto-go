@@ -59,6 +59,28 @@ func TestPollIngestionStatusCancellation(t *testing.T) {
 	}
 }
 
+func TestPollIngestionStatusFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		summary azkustoingestv2.OperationStatus
+	}{
+		{"failed", azkustoingestv2.OperationStatus{Failed: 1}},
+		{"partial-success", azkustoingestv2.OperationStatus{Succeeded: 1, Failed: 1}},
+		{"failure-with-in-progress", azkustoingestv2.OperationStatus{Failed: 1, InProgress: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			err := pollIngestionStatus(t.Context(), func(context.Context) (*azkustoingestv2.OperationStatus, error) {
+				calls++
+				return &tc.summary, nil
+			})
+			if err == nil || calls != 1 {
+				t.Fatalf("expected ingestion failure after one poll, got err=%v calls=%d", err, calls)
+			}
+		})
+	}
+}
+
 func TestPollIngestionStatusRetriesAndCompletes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		calls := 0

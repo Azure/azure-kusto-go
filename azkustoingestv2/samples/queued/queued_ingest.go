@@ -112,9 +112,9 @@ func pollIngestionStatus(ctx context.Context, getSummary func(context.Context) (
 			if summary.Succeeded > 0 || summary.Failed > 0 {
 				if summary.Failed > 0 {
 					fmt.Println("  Ingestion failed; inspect operation details securely rather than logging source URLs.")
-				} else {
-					fmt.Println("  Ingestion succeeded!")
+					return fmt.Errorf("queued ingestion failed for %d source(s)", summary.Failed)
 				}
+				fmt.Println("  Ingestion succeeded!")
 				return nil
 			}
 		}

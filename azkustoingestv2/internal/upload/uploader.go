@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"sync"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -183,6 +184,12 @@ func (u *ContainerUploaderBase) uploadWithRetries(
 ) (*ingestoptions.BlobSource, error) {
 	var lastErr error
 	seeker, seekable := stream.(io.Seeker)
+	var abort func()
+	if owner, ok := source.(uploadReadAborter); ok {
+		abort = owner.abortUploadRead
+	} else if owner, ok := stream.(uploadReadAborter); ok {
+		abort = owner.abortUploadRead
+	}
 	destinations := containers.Ranked()
 	attemptLimit := min(len(destinations), maxUploadAttempts)
 
@@ -204,8 +211,9 @@ func (u *ContainerUploaderBase) uploadWithRetries(
 			"sourceId", source.SourceID(),
 		)
 
+		input := &uploadAttemptReader{reader: stream, abort: abort}
 		checked := &uploadSourceReader{
-			reader: stream, name: source.Name(),
+			reader: input, name: source.Name(),
 		}
 		if validator, ok := source.(uploadSourceValidator); ok {
 			checked.validate = validator.ValidateUploadSource
@@ -213,7 +221,7 @@ func (u *ContainerUploaderBase) uploadWithRetries(
 		buffered := bufio.NewReader(checked)
 		_, err := buffered.Peek(1)
 		if err == nil {
-			err = u.uploadToContainer(ctx, blobPath, buffered, container, source.ShouldCompress())
+			err = u.uploadToContainer(ctx, blobPath, buffered, container, source.ShouldCompress(), input)
 		}
 		if checked.err != nil {
 			err = checked.err
@@ -239,6 +247,9 @@ func (u *ContainerUploaderBase) uploadWithRetries(
 				return nil, err
 			}
 			containers.ReportResult(container, false)
+			if input.wasAborted() {
+				return nil, ingestoptions.NewIngestClientError("upload failed after closing active source input; cannot retry the closed source", err, true)
+			}
 			if attempt+1 >= attemptLimit {
 				break
 			}
@@ -267,17 +278,37 @@ func (u *ContainerUploaderBase) uploadWithRetries(
 	return nil, lastErr
 }
 
-func (u *ContainerUploaderBase) uploadToContainer(ctx context.Context, blobPath string, stream io.Reader, container *resources.ExtendedContainerInfo, compress bool) error {
+func (u *ContainerUploaderBase) uploadToContainer(ctx context.Context, blobPath string, stream io.Reader, container *resources.ExtendedContainerInfo, compress bool, input *uploadAttemptReader) error {
 	ctx, cancel := context.WithTimeout(ctx, ingestoptions.BlobUploadTimeout)
 	defer cancel()
+	options := u.clientOptions
 
 	if compress {
 		pr, pw := io.Pipe()
 		done := make(chan struct{})
+		stop := func() {
+			abort := input.stop()
+			// Wake the storage SDK's reader, even if a failed request has not
+			// returned from UploadStream yet. EOF preserves the HTTP failure.
+			_ = pw.Close()
+			if abort != nil {
+				abort()
+			}
+		}
+		callbackDone := make(chan struct{})
+		stopCallback := context.AfterFunc(ctx, func() {
+			defer close(callbackDone)
+			stop()
+		})
 		defer func() {
+			stop()
 			_ = pr.Close()
+			if !stopCallback() {
+				<-callbackDone
+			}
 			<-done
 		}()
+		options.PerCallPolicies = append(slices.Clone(options.PerCallPolicies), uploadFailurePolicy{stop: stop})
 		go func(input io.Reader) {
 			defer close(done)
 			gw := gzip.NewWriter(pw)
@@ -289,9 +320,9 @@ func (u *ContainerUploaderBase) uploadToContainer(ctx context.Context, blobPath 
 
 	switch container.UploadMethod {
 	case ingestoptions.UploadMethodStorage:
-		return u.uploadUsingBlobAPI(ctx, blobPath, stream)
+		return u.uploadUsingBlobAPI(ctx, blobPath, stream, options)
 	case ingestoptions.UploadMethodLake:
-		return u.uploadUsingDataLakeAPI(ctx, blobPath, stream)
+		return u.uploadUsingDataLakeAPI(ctx, blobPath, stream, options)
 	default:
 		return ingestoptions.NewIngestClientError(
 			fmt.Sprintf("unsupported upload method: %v", container.UploadMethod), nil, true,

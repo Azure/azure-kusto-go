@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 
 	"github.com/google/uuid"
@@ -51,7 +53,7 @@ func WithSkipSecurityChecks(skip bool) Option {
 }
 
 // WithHTTPClient sets a custom http.Client.
-// HTTPS-to-HTTP redirects remain blocked without modifying the supplied client.
+// Only same-origin redirects are followed, without modifying the supplied client.
 func WithHTTPClient(c *http.Client) Option {
 	return func(b *BaseClient) { b.httpClient = c }
 }
@@ -186,6 +188,7 @@ func (c *BaseClient) setAuth(ctx context.Context, req *http.Request) error {
 func doWithRedirectProtection(client *http.Client, req *http.Request) (*http.Response, error) {
 	privateClient := *client
 	checkRedirect := client.CheckRedirect
+	origin := *req.URL
 	privateClient.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 		if checkRedirect != nil {
 			if err := checkRedirect(next, via); err != nil {
@@ -198,9 +201,32 @@ func doWithRedirectProtection(client *http.Client, req *http.Request) (*http.Res
 		if len(via) > 0 && via[len(via)-1].URL.Scheme == "https" && next.URL.Scheme == "http" {
 			return ingestoptions.NewIngestClientError("cannot follow redirect from HTTPS to HTTP", nil, true)
 		}
+		if !sameOrigin(&origin, next.URL) {
+			return ingestoptions.NewIngestClientError("cannot follow cross-origin redirect", nil, true)
+		}
 		return nil
 	}
 	return privateClient.Do(req)
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		originPort(a) == originPort(b)
+}
+
+func originPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
 }
 
 // HTTPClient returns the underlying http.Client.

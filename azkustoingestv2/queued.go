@@ -71,6 +71,12 @@ func (c *QueuedIngestClient) ingestSource(ctx context.Context, database, table s
 		if s.Format() != props.Format {
 			local = formattedLocalSource{LocalSource: s, format: props.Format}
 		}
+		if file, ok := s.(*ingestoptions.FileSource); ok {
+			local = struct {
+				ingestoptions.LocalSource
+				upload.ReadAborter
+			}{local, func() { closeIngestionSource(file, c.logger) }}
+		}
 		blobSource, err := c.uploader.Upload(ctx, local)
 		if err != nil {
 			return nil, fmt.Errorf("failed to upload source: %w", err)

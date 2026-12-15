@@ -7,17 +7,22 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -293,7 +298,7 @@ func TestBlobUploadPreservesDefaultConcurrency(t *testing.T) {
 			Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
 	})
 	payload := bytes.NewReader(make([]byte, int(4*ingestoptions.UploadBlockSizeBytes)))
-	if err := u.uploadUsingBlobAPI(ctx, "https://example.test/container/data.csv", payload); err != nil {
+	if err := u.uploadUsingBlobAPI(ctx, "https://example.test/container/data.csv", payload, u.clientOptions); err != nil {
 		t.Fatal(err)
 	}
 	if blocks.Load() != 4 || !committed {
@@ -361,7 +366,7 @@ func TestDataLakeUploadHonorsConcurrencyOption(t *testing.T) {
 		writer.CloseWithError(err)
 		writeDone <- err
 	}()
-	err := u.uploadUsingDataLakeAPI(ctx, "https://example.test/workspace/folder/data.csv", reader)
+	err := u.uploadUsingDataLakeAPI(ctx, "https://example.test/workspace/folder/data.csv", reader, u.clientOptions)
 	if err != nil {
 		cancel()
 	}
@@ -493,6 +498,148 @@ func TestUploadRetryRewindsToZeroAndRecompresses(t *testing.T) {
 		}
 	}
 	t.Fatal("retry did not transfer data")
+}
+
+type uploadReadNotifier struct {
+	io.Reader
+	started chan struct{}
+	once    sync.Once
+}
+
+func (r *uploadReadNotifier) Read(p []byte) (int, error) {
+	r.once.Do(func() { close(r.started) })
+	return r.Reader.Read(p)
+}
+
+func TestCompressedUploadHTTPRetryPreservesSource(t *testing.T) {
+	payload := make([]byte, int(ingestoptions.UploadBlockSizeBytes)+128*1024)
+	rand.NewChaCha8([32]byte{}).Read(payload)
+	for _, method := range []ingestoptions.UploadMethod{ingestoptions.UploadMethodStorage, ingestoptions.UploadMethodLake} {
+		t.Run(method.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				pipe, writer := io.Pipe()
+				defer pipe.Close()
+				defer writer.Close()
+				input := &uploadReadNotifier{Reader: pipe, started: make(chan struct{})}
+				var aborts atomic.Int32
+				source := struct {
+					ingestoptions.LocalSource
+					ReadAborter
+				}{
+					ingestoptions.NewStreamSource(io.NopCloser(io.MultiReader(bytes.NewReader(payload), input)), ingestoptions.FormatCSV),
+					func() { aborts.Add(1); pipe.Close() },
+				}
+				u := newTestUploader(t, method, []string{"https://example.test/workspace/folder"}, WithUploaderMaxConcurrency(2))
+				u.clientOptions.Retry.MaxRetries = 1
+				u.clientOptions.Retry.RetryDelay = time.Nanosecond
+				u.clientOptions.Retry.MaxRetryDelay = time.Nanosecond
+				var failed atomic.Bool
+				retrying := make(chan struct{})
+				var mu sync.Mutex
+				blocks := make(map[string][]byte)
+				appends := make(map[int64][]byte)
+				var uploaded []byte
+				u.clientOptions.Transport = uploadTransportFunc(func(req *http.Request) (*http.Response, error) {
+					if req.Body != nil {
+						defer req.Body.Close()
+					}
+					query := req.URL.Query()
+					status := http.StatusCreated
+					switch {
+					case query.Get("resource") == "file":
+					case query.Get("comp") == "block" || query.Get("action") == "append":
+						if failed.CompareAndSwap(false, true) {
+							<-input.started
+							close(retrying)
+							return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header), Body: http.NoBody, Request: req}, nil
+						}
+						data, err := io.ReadAll(req.Body)
+						if err != nil {
+							return nil, err
+						}
+						mu.Lock()
+						if method == ingestoptions.UploadMethodStorage {
+							blocks[query.Get("blockid")] = data
+						} else {
+							position, err := strconv.ParseInt(query.Get("position"), 10, 64)
+							if err != nil {
+								mu.Unlock()
+								return nil, err
+							}
+							appends[position] = data
+							status = http.StatusAccepted
+						}
+						mu.Unlock()
+					case query.Get("comp") == "blocklist":
+						var list struct {
+							Latest []string `xml:"Latest"`
+						}
+						if err := xml.NewDecoder(req.Body).Decode(&list); err != nil {
+							return nil, err
+						}
+						mu.Lock()
+						for _, id := range list.Latest {
+							uploaded = append(uploaded, blocks[id]...)
+						}
+						mu.Unlock()
+					case query.Get("action") == "flush":
+						mu.Lock()
+						for position := int64(0); ; {
+							data, ok := appends[position]
+							if !ok {
+								break
+							}
+							uploaded = append(uploaded, data...)
+							position += int64(len(data))
+						}
+						mu.Unlock()
+						status = http.StatusOK
+					default:
+						return nil, fmt.Errorf("unexpected upload request %s", req.URL)
+					}
+					return &http.Response{StatusCode: status, Header: make(http.Header), Body: http.NoBody, Request: req}, nil
+				})
+				type outcome struct {
+					blob *ingestoptions.BlobSource
+					err  error
+				}
+				done := make(chan outcome, 1)
+				go func() {
+					blob, err := u.Upload(t.Context(), source)
+					done <- outcome{blob, err}
+				}()
+				<-retrying
+				synctest.Wait()
+				if aborts.Load() != 0 {
+					t.Error("transient HTTP failure aborted owned input before SDK retries were exhausted")
+				}
+				var got outcome
+				var returned bool
+				select {
+				case got = <-done:
+					returned = true
+					t.Error("transient HTTP failure prematurely ended the streaming upload")
+				default:
+				}
+				writer.Close()
+				if !returned {
+					got = <-done
+				}
+				if got.err != nil || got.blob == nil || aborts.Load() != 0 {
+					t.Fatalf("HTTP retry did not recover without closing input: blob=%v err=%v aborts=%d", got.blob, got.err, aborts.Load())
+				}
+				gzipReader, err := gzip.NewReader(bytes.NewReader(uploaded))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer gzipReader.Close()
+				data, err := io.ReadAll(gzipReader)
+				if err != nil || !bytes.Equal(data, payload) {
+					t.Fatalf("HTTP retry truncated or changed the upload: bytes=%d want=%d err=%v", len(data), len(payload), err)
+				}
+			})
+		})
+	}
 }
 
 func TestUploadStorageErrorsCycleContainers(t *testing.T) {

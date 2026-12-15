@@ -199,6 +199,7 @@ func EnableTracking() FileOption {
 }
 
 // CompressionType declares existing source compression; it does not compress data.
+// Explicit values, including CompressionNone, override filename inference.
 func CompressionType(compression ingestoptions.CompressionType) FileOption {
 	return func(c *fileConfig) error { c.compression = &compression; return nil }
 }
@@ -216,6 +217,8 @@ func DeleteSource() FileOption {
 }
 
 // WithLeaveOpen controls reader ownership for FromReader. The default is true.
+// Set false to allow closing on cancellation or upload failure to unblock active
+// reads, as well as when ingestion finishes.
 func WithLeaveOpen(leaveOpen bool) FileOption {
 	return func(c *fileConfig) error { c.leaveOpen = leaveOpen; return nil }
 }
@@ -332,6 +335,11 @@ func (d ingestionDefaults) fromReader(ctx context.Context, reader io.Reader, opt
 		} else {
 			stream = io.NopCloser(reader)
 		}
+	}
+	if !c.leaveOpen {
+		var cleanup func()
+		stream, cleanup = newCancelableSourceReader(ctx, stream)
+		defer cleanup()
 	}
 	opts := []ingestoptions.StreamSourceOption{ingestoptions.WithLeaveOpen(c.leaveOpen)}
 	if c.compression != nil {

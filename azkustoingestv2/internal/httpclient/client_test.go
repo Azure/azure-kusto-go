@@ -294,6 +294,86 @@ func TestBaseClientBlocksHTTPSRedirectDowngrade(t *testing.T) {
 	}
 }
 
+func TestBaseClientProtectsRedirectOrigin(t *testing.T) {
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		for _, tc := range []struct {
+			name        string
+			targetHost  string
+			port        string
+			rewrite     string
+			skip        bool
+			wantBlocked bool
+		}{
+			{name: "same-origin"},
+			{name: "same-origin-default-port", port: "443"},
+			{name: "cross-host", targetHost: "untrusted.example", wantBlocked: true},
+			{name: "cross-port", port: "8443", wantBlocked: true},
+			{name: "caller-rewrites-cross-origin", rewrite: "cross-origin", wantBlocked: true},
+			{name: "caller-restores-origin", targetHost: "untrusted.example", rewrite: "same-origin"},
+			{name: "security-bypass", targetHost: "untrusted.example", skip: true, wantBlocked: true},
+		} {
+			t.Run(strconv.Itoa(status)+"/"+tc.name, func(t *testing.T) {
+				origin := metadataTestURL()
+				originHost := strings.TrimPrefix(origin, "https://")
+				targetHost := originHost
+				if tc.targetHost != "" {
+					targetHost = tc.targetHost
+				}
+				if tc.port != "" {
+					targetHost += ":" + tc.port
+				}
+				calls := 0
+				const payload = `{"blobUrl":"https://storage.blob.core.windows.net/c/data.csv?sig=test-sas"}`
+				httpClient := &http.Client{
+					Transport: endpointTransport(func(req *http.Request) (*http.Response, error) {
+						if req.URL.Path == authMetadataPath {
+							return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody, Request: req}, nil
+						}
+						calls++
+						body, err := io.ReadAll(req.Body)
+						req.Body.Close()
+						if err != nil {
+							return nil, err
+						}
+						if req.Method != http.MethodPost || string(body) != payload {
+							t.Errorf("redirect changed the POST payload: method=%s body=%s", req.Method, body)
+						}
+						if calls == 1 {
+							return &http.Response{StatusCode: status,
+								Header: http.Header{"Location": []string{"https://" + targetHost + "/end"}},
+								Body:   http.NoBody, Request: req}, nil
+						}
+						return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
+					}),
+				}
+				if tc.rewrite != "" {
+					httpClient.CheckRedirect = func(next *http.Request, _ []*http.Request) error {
+						next.URL.Host = originHost
+						if tc.rewrite == "cross-origin" {
+							next.URL.Host = "untrusted.example"
+						}
+						return nil
+					}
+				}
+				client := NewBaseClient(func(context.Context) (string, error) { return "token", nil }, nil,
+					WithHTTPClient(httpClient), WithSkipSecurityChecks(tc.skip))
+				response, err := client.Do(t.Context(), http.MethodPost, origin+"/start", strings.NewReader(payload), "application/json")
+				if response != nil {
+					response.Body.Close()
+				}
+				if tc.wantBlocked {
+					var clientErr *ingestoptions.IngestClientError
+					if !errors.As(err, &clientErr) || !clientErr.IsPermanent || calls != 1 {
+						t.Fatalf("cross-origin POST was not blocked: requests=%d error=%v", calls, err)
+					}
+				} else if err != nil || response == nil || response.StatusCode != http.StatusOK || calls != 2 {
+					t.Fatalf("same-origin POST was not preserved: requests=%d response=%v error=%v", calls, response, err)
+				}
+			})
+		}
+	}
+}
+
 func TestBaseClientPreservesRedirectPolicy(t *testing.T) {
 	policyError := errors.New("caller rejected redirect")
 	for _, tc := range []struct {
@@ -311,7 +391,7 @@ func TestBaseClientPreservesRedirectPolicy(t *testing.T) {
 	}{
 		{name: "https", scheme: "https", target: "https", auth: true, redirects: 1, wantStatus: http.StatusOK, wantCalls: 2},
 		{name: "http-without-auth", scheme: "http", target: "http", redirects: 1, wantStatus: http.StatusOK, wantCalls: 2},
-		{name: "upgrade-without-auth", scheme: "http", target: "https", redirects: 1, wantStatus: http.StatusOK, wantCalls: 2},
+		{name: "upgrade-without-auth", scheme: "http", target: "https", redirects: 1, wantBlocked: true, wantCalls: 1},
 		{name: "caller-error", scheme: "https", target: "https", auth: true, redirects: 1,
 			policy: func(*http.Request, []*http.Request) error { return policyError }, wantErr: policyError, wantCalls: 1},
 		{name: "caller-stops", scheme: "https", target: "https", auth: true, redirects: 1,
@@ -367,7 +447,7 @@ func TestBaseClientPreservesRedirectPolicy(t *testing.T) {
 			case tc.wantBlocked:
 				var clientErr *ingestoptions.IngestClientError
 				if !errors.As(err, &clientErr) || !clientErr.IsPermanent {
-					t.Fatalf("caller policy bypassed downgrade protection: %v", err)
+					t.Fatalf("redirect origin protection was bypassed: %v", err)
 				}
 			case tc.wantLimit:
 				if err == nil || !strings.Contains(err.Error(), "stopped after 10 redirects") {

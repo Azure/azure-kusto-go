@@ -4,6 +4,8 @@
 package azkustoingestv2
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -416,6 +418,59 @@ func TestFileOptionsBlobMetadataAndProperties(t *testing.T) {
 	}
 }
 
+func TestFromFileExplicitNoneOverridesCompressionSuffix(t *testing.T) {
+	payload := []byte("name,age\nAlice,30\n")
+	for _, method := range []ingestoptions.UploadMethod{ingestoptions.UploadMethodStorage, ingestoptions.UploadMethodLake} {
+		for _, suffix := range []string{".gz", ".zip"} {
+			for _, dontCompress := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/dont-compress=%t", method, suffix, dontCompress), func(t *testing.T) {
+					path := filepath.Join(t.TempDir(), "data.csv"+suffix)
+					if err := os.WriteFile(path, payload, 0600); err != nil {
+						t.Fatal(err)
+					}
+					cluster := newMockIngestServices(t, method)
+					client := cluster.newClient(false)
+					options := []FileOption{Database("db"), Table("table"), CompressionType(ingestoptions.CompressionNone)}
+					if dontCompress {
+						options = append(options, DontCompress())
+					}
+					result, err := client.FromFile(t.Context(), path, options...)
+					if err != nil || result == nil || result.Kind != ingestoptions.IngestKindQueued {
+						t.Fatalf("ingest local file: result=%v err=%v", result, err)
+					}
+					cluster.mu.Lock()
+					defer cluster.mu.Unlock()
+					if len(cluster.blobs) != 1 || len(cluster.submissions) != 1 {
+						t.Fatalf("uploads=%d submissions=%d, want one of each", len(cluster.blobs), len(cluster.submissions))
+					}
+					if cluster.submissions[0].Properties.Format != "csv" {
+						t.Fatalf("CSV format inference changed: %q", cluster.submissions[0].Properties.Format)
+					}
+					for name, blob := range cluster.blobs {
+						data := blob.data
+						wantSuffix := "_csv"
+						if !dontCompress {
+							wantSuffix += ".gz"
+							reader, err := gzip.NewReader(bytes.NewReader(data))
+							if err != nil {
+								t.Fatalf("plain CSV was mislabeled as precompressed: %v", err)
+							}
+							data, err = io.ReadAll(reader)
+							_ = reader.Close()
+							if err != nil {
+								t.Fatal(err)
+							}
+						}
+						if !strings.HasSuffix(name, wantSuffix) || !bytes.Equal(data, payload) {
+							t.Fatalf("incorrect upload name or encoding: name=%q want suffix=%q data=%q", name, wantSuffix, data)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestIfNotExistsRejectsInvalidJSON(t *testing.T) {
 	client := &QueuedIngestClient{}
 	for name, input := range map[string]string{
@@ -525,6 +580,9 @@ func TestNormalizeIngestProperties(t *testing.T) {
 		{"gzip-extension", "data.json.gzip", true, ingestoptions.FormatUnknown, ingestoptions.FormatUnknown, ingestoptions.FormatJSON, false},
 		{"blob-url-query", "https://storage/DATA.JSON.zip?sig=token&filename=data.csv", false, ingestoptions.FormatUnknown, ingestoptions.FormatUnknown, ingestoptions.FormatJSON, false},
 		{"blob-semicolon-auth", "https://storage/data.json;managed_identity=system", false, ingestoptions.FormatUnknown, ingestoptions.FormatUnknown, ingestoptions.FormatJSON, true},
+		{"blob-encoded-semicolon", "https://storage/data%3B2026.json", false, ingestoptions.FormatUnknown, ingestoptions.FormatUnknown, ingestoptions.FormatJSON, true},
+		{"blob-encoded-semicolon-auth", "https://storage/data%3b2026.json;managed_identity=system", false, ingestoptions.FormatUnknown, ingestoptions.FormatUnknown, ingestoptions.FormatJSON, true},
+		{"blob-encoded-compressed-extension-auth", "https://storage/data%3B2026%2Ejson.gz;token=first;second", false, ingestoptions.FormatUnknown, ingestoptions.FormatUnknown, ingestoptions.FormatJSON, false},
 		{"blob-gzip-semicolon-auth", "https://storage/DATA.JSON.GZ;managed_identity=system", false, ingestoptions.FormatUnknown, ingestoptions.FormatUnknown, ingestoptions.FormatJSON, false},
 		{"blob-multiple-semicolons", "https://storage/data.json.zip;token=first;second", false, ingestoptions.FormatUnknown, ingestoptions.FormatUnknown, ingestoptions.FormatJSON, true},
 		{"blob-query-preserves-semicolons", "https://storage/data;managed_identity=literal.json.gz?sig=token", false, ingestoptions.FormatUnknown, ingestoptions.FormatUnknown, ingestoptions.FormatJSON, true},

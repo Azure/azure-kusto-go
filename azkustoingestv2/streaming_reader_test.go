@@ -241,14 +241,14 @@ func TestStreamingWaitsForActiveHTTPRead(t *testing.T) {
 							t.Fatal(err)
 						}
 						defer client.Close()
-						source := ingestoptions.NewStreamSource(stream, format, ingestoptions.WithLeaveOpen(leaveOpen))
 						type outcome struct {
 							result *ingestoptions.ExtendedIngestResponse
 							err    error
 						}
 						done := make(chan outcome, 1)
 						go func() {
-							result, err := client.ingestSource(ctx, "db", "table", source, nil)
+							result, err := client.FromReader(ctx, stream, Database("db"), Table("table"),
+								FileFormat(format), WithLeaveOpen(leaveOpen))
 							done <- outcome{result, err}
 						}()
 						<-input.started

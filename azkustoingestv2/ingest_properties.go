@@ -38,10 +38,12 @@ func resolveIngestFormat(source ingestoptions.IngestionSource, requested ingesto
 	case *ingestoptions.BlobSource:
 		name = s.BlobPath()
 		if u, err := url.Parse(name); err == nil && u.Host != "" {
-			name = u.Path
+			name = u.EscapedPath()
 			if u.RawQuery == "" {
 				name, _, _ = strings.Cut(name, ";")
 			}
+			// EscapedPath returns valid escapes, and a literal semicolon cannot split one.
+			name, _ = url.PathUnescape(name)
 		}
 	}
 	name = strings.ToLower(name)

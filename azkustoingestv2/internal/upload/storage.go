@@ -9,15 +9,16 @@ import (
 	"io"
 	"net/url"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azdatalake/file"
 
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
 )
 
-func (u *ContainerUploaderBase) uploadUsingBlobAPI(ctx context.Context, blobPath string, stream io.Reader) error {
+func (u *ContainerUploaderBase) uploadUsingBlobAPI(ctx context.Context, blobPath string, stream io.Reader, options policy.ClientOptions) error {
 	client, err := blockblob.NewClientWithNoCredential(blobPath, &blockblob.ClientOptions{
-		ClientOptions: u.clientOptions,
+		ClientOptions: options,
 	})
 	if err != nil {
 		return fmt.Errorf("create blob upload client: %w", err)
@@ -32,8 +33,8 @@ func (u *ContainerUploaderBase) uploadUsingBlobAPI(ctx context.Context, blobPath
 	return nil
 }
 
-func (u *ContainerUploaderBase) uploadUsingDataLakeAPI(ctx context.Context, blobPath string, stream io.Reader) error {
-	options := &file.ClientOptions{ClientOptions: u.clientOptions}
+func (u *ContainerUploaderBase) uploadUsingDataLakeAPI(ctx context.Context, blobPath string, stream io.Reader, clientOptions policy.ClientOptions) error {
+	options := &file.ClientOptions{ClientOptions: clientOptions}
 	var client *file.Client
 	var err error
 	if u.tokenCredential != nil {

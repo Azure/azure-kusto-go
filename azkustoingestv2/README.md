@@ -114,7 +114,7 @@ client, err := azkustoingestv2.NewQueuedClient(
     azkustoingestv2.WithTokenProvider(myTokenProvider),
 )
 if err != nil {
-    log.Fatal(err)
+    log.Fatal("Could not create queued ingestion client")
 }
 defer client.Close()
 
@@ -128,7 +128,7 @@ resp, err := client.FromFile(ctx,
     azkustoingestv2.EnableTracking(),
 )
 if err != nil {
-    log.Fatal(err)
+    log.Fatal("Could not submit ingestion request")
 }
 
 // Poll for completion
@@ -143,11 +143,28 @@ result, err := client.PollForCompletion(ctx, op,
     azkustoingestv2.WithPollingInterval(5*time.Second),
     azkustoingestv2.WithPollingTimeout(5*time.Minute),
 )
-if err != nil {
-    log.Fatalf("Ingestion did not complete successfully: %v; last status: %+v", err, result)
+if result != nil && result.Status != nil {
+    status := result.Status
+    log.Printf("Ingestion status: operationID=%s succeeded=%d failed=%d canceled=%d inProgress=%d",
+        op.OperationID, status.Succeeded, status.Failed, status.Canceled, status.InProgress)
 }
-fmt.Printf("Ingestion completed: %+v\n", result)
+if err != nil {
+    reason := "failed"
+    switch {
+    case errors.Is(err, context.Canceled):
+        reason = "canceled"
+    case errors.Is(err, context.DeadlineExceeded):
+        reason = "timed out"
+    }
+    log.Fatalf("Ingestion %s: operationID=%s", reason, op.OperationID)
+}
+fmt.Printf("Ingestion completed: operationID=%s\n", op.OperationID)
 ```
+
+The fragment uses the standard-library `context`, `errors`, `fmt`, `log`, and
+`time` packages. Log only selected diagnostic fields: service-supplied blob paths,
+messages, and raw errors may contain credentials. The example deliberately omits
+them; the full polling response remains available to the application.
 
 `PollForCompletion` is explicit: `EnableTracking` only enables service-side tracking,
 not background polling. Enable it when a queued operation ID is needed, including
@@ -219,8 +236,12 @@ or failure and after any managed retries or queued fallback. Readers passed to
 `FromReader` remain **caller-owned and open by default**, matching `azkustoingest`.
 Use `WithLeaveOpen(false)` to transfer closing responsibility to the SDK;
 all ingestion modes then close the reader when the complete call finishes,
-on success or failure, after any retries/fallback. The default was previously
-SDK-close: applications relying on that behavior must now opt in explicitly.
+on success or failure, after any retries/fallback, or earlier when cancellation
+or a failed upload requires unblocking an active read. Closing can interrupt a
+blocked read only if the reader's `Close` unblocks `Read`; caller-owned input must
+be unblocked by the caller. A reader closed to abort an upload cannot be retried.
+The default was previously SDK-close: applications relying on that behavior must
+now opt in explicitly.
 Caller-owned readers must eventually be closed by the caller. Reusing one also
 requires rewinding or otherwise supplying unread data; leaving it open does not
 rewind it or make concurrent use safe.

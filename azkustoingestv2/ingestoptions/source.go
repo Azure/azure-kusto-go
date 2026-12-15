@@ -150,15 +150,13 @@ type FileSource struct {
 // NewFileSource creates a new FileSource.
 func NewFileSource(path string, format DataFormat, opts ...FileSourceOption) *FileSource {
 	s := &FileSource{
-		path:     path,
-		format:   format,
-		sourceID: uuid.New(),
+		path:            path,
+		format:          format,
+		compressionType: detectCompressionFromPath(path),
+		sourceID:        uuid.New(),
 	}
 	for _, opt := range opts {
 		opt.applyToFile(s)
-	}
-	if s.compressionType == CompressionNone {
-		s.compressionType = detectCompressionFromPath(path)
 	}
 	s.name = fmt.Sprintf("file_%s%s%s", sanitizeUUID(s.sourceID), s.format, s.compressionType.String())
 	return s
@@ -176,6 +174,7 @@ func (f fileSourceOptionFunc) applyToFile(s *FileSource) {
 }
 
 // WithFileCompression sets the compression type for a FileSource.
+// Explicit values, including CompressionNone, override filename inference.
 func WithFileCompression(ct CompressionType) FileSourceOption {
 	return fileSourceOptionFunc(func(s *FileSource) { s.compressionType = ct })
 }

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,6 +20,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
+	"time"
+
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/config"
@@ -26,6 +31,517 @@ import (
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/testutil"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/upload"
 )
+
+type pausedUploadReader struct {
+	*streamingPipeReader
+	prefix *bytes.Reader
+	active atomic.Int32
+}
+
+func (r *pausedUploadReader) Read(p []byte) (int, error) {
+	r.active.Add(1)
+	defer r.active.Add(-1)
+	if r.prefix.Len() != 0 {
+		return r.prefix.Read(p)
+	}
+	return r.streamingPipeReader.Read(p)
+}
+
+type seekablePausedUploadReader struct{ *pausedUploadReader }
+
+func (r seekablePausedUploadReader) Seek(offset int64, whence int) (int64, error) {
+	return r.prefix.Seek(offset, whence)
+}
+
+type uploadCloseFunc func() error
+
+func (close uploadCloseFunc) Close() error { return close() }
+
+func TestCompressedUploadShutdown(t *testing.T) {
+	payload := make([]byte, int(ingestoptions.UploadBlockSizeBytes)+128*1024)
+	rand.NewChaCha8([32]byte{}).Read(payload)
+	for _, mode := range []string{"queued", "managed-queued"} {
+		for _, method := range []ingestoptions.UploadMethod{ingestoptions.UploadMethodStorage, ingestoptions.UploadMethodLake} {
+			for _, ownership := range []string{"default", "borrowed", "owned"} {
+				for _, seekable := range []bool{false, true} {
+					for _, failure := range []string{"http-error", "transport-error", "upload-timeout", "close-error", "close-does-not-unblock"} {
+						if seekable && failure != "http-error" || strings.HasPrefix(failure, "close-") && ownership != "owned" {
+							continue
+						}
+						t.Run(fmt.Sprintf("%s/%s/%s/seekable=%t/%s", mode, method, ownership, seekable, failure), func(t *testing.T) {
+							synctest.Test(t, func(t *testing.T) {
+								ctx, cancel := context.WithCancel(t.Context())
+								defer cancel()
+								pipe, writer := io.Pipe()
+								defer pipe.Close()
+								defer writer.Close()
+								input := &pausedUploadReader{
+									streamingPipeReader: &streamingPipeReader{PipeReader: pipe, started: make(chan struct{})},
+									prefix:              bytes.NewReader(payload),
+								}
+								var reader io.Reader = input
+								if seekable {
+									reader = seekablePausedUploadReader{input}
+								}
+								if strings.HasPrefix(failure, "close-") {
+									reader = struct {
+										io.Reader
+										io.Closer
+									}{reader, uploadCloseFunc(func() error {
+										if failure == "close-does-not-unblock" {
+											input.closes.Add(1)
+											return nil
+										}
+										_ = input.Close()
+										return errors.New("source close failed")
+									})}
+								}
+								transportErr := errors.New("upload transport failed")
+								uploadStarted := make(chan struct{})
+								var started sync.Once
+								var requests atomic.Int32
+								var secondDestinationRequests atomic.Int32
+								options := []ClientOption{
+									WithUploadMethod(method),
+									WithMaxConcurrency(2),
+									WithTokenProvider(func(context.Context) (string, error) { return "token", nil }),
+									WithHTTPClient(&http.Client{Transport: endpointCorrectionTransport(func(r *http.Request) (*http.Response, error) {
+										if r.URL.Path == "/v1/rest/ingestion/configuration" {
+											return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Request: r,
+												Body: io.NopCloser(strings.NewReader(`{"containerSettings":{
+													"containers":[{"path":"https://account.blob.core.windows.net/first?sig=test"},{"path":"https://account.blob.core.windows.net/second?sig=test"}],
+													"lakeFolders":[{"path":"https://account.dfs.core.windows.net/first?sig=test"},{"path":"https://account.dfs.core.windows.net/second?sig=test"}]
+												}}`))}, nil
+										}
+										if r.Method == http.MethodPut && r.URL.Query().Get("resource") == "file" {
+											return &http.Response{StatusCode: http.StatusCreated, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
+										}
+										requests.Add(1)
+										if strings.HasPrefix(r.URL.Path, "/second/") {
+											secondDestinationRequests.Add(1)
+										}
+										<-input.started
+										started.Do(func() { close(uploadStarted) })
+										if failure == "upload-timeout" {
+											<-r.Context().Done()
+											return nil, r.Context().Err()
+										}
+										if failure == "transport-error" {
+											return nil, transportErr
+										}
+										return &http.Response{StatusCode: http.StatusForbidden, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
+									})}),
+								}
+								var client IngestClient
+								var err error
+								if mode == "queued" {
+									client, err = NewQueuedClient("https://localhost", options...)
+								} else {
+									options = append(options, withManagedStreamingPolicy(forceQueuedStreamingPolicy{policy.NewDefaultManagedStreamingPolicy()}))
+									client, err = NewManagedStreamingClient("https://localhost", "https://localhost", options...)
+								}
+								if err != nil {
+									t.Fatal(err)
+								}
+								defer client.Close()
+								var logs bytes.Buffer
+								logger := slog.New(slog.NewTextHandler(&logs, nil))
+								switch c := client.(type) {
+								case *QueuedIngestClient:
+									c.logger = logger
+								case *ManagedStreamingIngestClient:
+									c.logger, c.queuedClient.logger = logger, logger
+								}
+								fileOptions := []FileOption{Database("db"), Table("table")}
+								if ownership != "default" {
+									fileOptions = append(fileOptions, WithLeaveOpen(ownership == "borrowed"))
+								}
+								done := make(chan error, 1)
+								go func() {
+									result, err := client.FromReader(ctx, reader, fileOptions...)
+									if result != nil {
+										t.Error("failed upload returned an ingestion result")
+									}
+									done <- err
+								}()
+								<-uploadStarted
+								if failure == "upload-timeout" {
+									time.Sleep(ingestoptions.BlobUploadTimeout)
+								} else if failure == "transport-error" {
+									time.Sleep(time.Minute)
+								}
+								synctest.Wait()
+								var gotErr error
+								if failure == "close-does-not-unblock" {
+									select {
+									case <-done:
+										t.Fatal("abandoned the compression worker while its input was still being read")
+									default:
+									}
+									if input.closes.Load() != 1 {
+										t.Error("did not attempt to unblock owned input")
+									}
+									writer.Close()
+									gotErr = <-done
+								} else if ownership == "owned" {
+									select {
+									case gotErr = <-done:
+									default:
+										t.Error("failed upload did not unblock its owned input and compression worker")
+										writer.Close()
+										gotErr = <-done
+									}
+								} else {
+									select {
+									case <-done:
+										t.Fatal("returned while borrowed input was still being read")
+									default:
+									}
+									if input.closes.Load() != 0 {
+										t.Error("failed upload closed caller-owned input")
+									}
+									writer.Close()
+									gotErr = <-done
+									var p [1]byte
+									if _, err := pipe.Read(p[:]); err != io.EOF {
+										t.Errorf("borrowed input did not remain open: %v", err)
+									}
+								}
+								if ctx.Err() != nil {
+									t.Fatal("upload failure canceled the caller's context")
+								}
+								if failure == "upload-timeout" {
+									if !errors.Is(gotErr, context.DeadlineExceeded) {
+										t.Errorf("upload timeout was lost: %v", gotErr)
+									}
+								} else if failure == "transport-error" {
+									if !errors.Is(gotErr, transportErr) {
+										t.Errorf("original transport failure was lost: %v", gotErr)
+									}
+								} else {
+									var responseErr *azcore.ResponseError
+									if !errors.As(gotErr, &responseErr) || responseErr.StatusCode != http.StatusForbidden {
+										t.Errorf("original upload failure was lost: %v", gotErr)
+									}
+								}
+								if failure == "close-error" && strings.Count(logs.String(), "failed to close ingestion source") != 1 {
+									t.Errorf("close failure was not logged exactly once: %s", logs.String())
+								}
+								var wantCloses int32
+								wantSecondDestination := false
+								if ownership == "owned" {
+									wantCloses = 1
+								} else if seekable {
+									wantSecondDestination = true
+								}
+								if input.closes.Load() != wantCloses || (secondDestinationRequests.Load() != 0) != wantSecondDestination || requests.Load() == 0 || input.active.Load() != 0 {
+									t.Errorf("unsafe upload shutdown: closes=%d want=%d second destination requests=%d want retry=%t requests=%d active reads=%d",
+										input.closes.Load(), wantCloses, secondDestinationRequests.Load(), wantSecondDestination, requests.Load(), input.active.Load())
+								}
+							})
+						})
+					}
+				}
+			}
+		}
+	}
+}
+
+func newReaderCancellationClient(t *testing.T, mode string, method ingestoptions.UploadMethod, requests *atomic.Int32) IngestClient {
+	t.Helper()
+	options := []ClientOption{
+		WithUploadMethod(method),
+		WithTokenProvider(func(context.Context) (string, error) { return "token", nil }),
+		WithHTTPClient(&http.Client{Transport: endpointCorrectionTransport(func(r *http.Request) (*http.Response, error) {
+			if err := r.Context().Err(); err != nil {
+				return nil, err
+			}
+			if r.Method == http.MethodGet && r.URL.Path == "/v1/rest/ingestion/configuration" {
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Request: r,
+					Body: io.NopCloser(strings.NewReader(`{"containerSettings":{
+						"containers":[{"path":"https://account.blob.core.windows.net/container?sig=test"}],
+						"lakeFolders":[{"path":"https://account.dfs.core.windows.net/workspace/lakehouse/Files/Ingestions?sig=test"}]
+					}}`))}, nil
+			}
+			requests.Add(1)
+			return nil, errors.New("unexpected upload or ingestion request")
+		})}),
+	}
+	var client IngestClient
+	var err error
+	if mode == "queued" {
+		client, err = NewQueuedClient("https://localhost", options...)
+	} else {
+		if mode == "managed-queued" {
+			options = append(options, withManagedStreamingPolicy(forceQueuedStreamingPolicy{policy.NewDefaultManagedStreamingPolicy()}))
+		}
+		client, err = NewManagedStreamingClient("https://localhost", "https://localhost", options...)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return client
+}
+
+func TestFromReaderBlockedInitialReadCancellation(t *testing.T) {
+	for _, mode := range []string{"queued", "managed", "managed-queued"} {
+		for _, method := range []ingestoptions.UploadMethod{ingestoptions.UploadMethodStorage, ingestoptions.UploadMethodLake} {
+			for _, compress := range []bool{false, true} {
+				for _, ownership := range []string{"default", "borrowed", "owned"} {
+					for _, deadline := range []bool{false, true} {
+						t.Run(fmt.Sprintf("%s/%s/gzip=%t/%s/deadline=%t", mode, method, compress, ownership, deadline), func(t *testing.T) {
+							synctest.Test(t, func(t *testing.T) {
+								ctx, cancel := context.WithCancel(t.Context())
+								if deadline {
+									cancel()
+									ctx, cancel = context.WithTimeout(t.Context(), time.Second)
+								}
+								defer cancel()
+								pipe, writer := io.Pipe()
+								defer pipe.Close()
+								defer writer.Close()
+								input := &streamingPipeReader{PipeReader: pipe, started: make(chan struct{})}
+								var requests atomic.Int32
+								client := newReaderCancellationClient(t, mode, method, &requests)
+								options := []FileOption{Database("db"), Table("table")}
+								if !compress {
+									options = append(options, DontCompress())
+								}
+								if ownership != "default" {
+									options = append(options, WithLeaveOpen(ownership == "borrowed"))
+								}
+								done := make(chan error, 1)
+								go func() {
+									result, err := client.FromReader(ctx, input, options...)
+									if result != nil {
+										t.Error("canceled ingestion returned a result")
+									}
+									done <- err
+								}()
+								<-input.started
+								synctest.Wait()
+								if deadline {
+									time.Sleep(time.Second)
+								} else {
+									cancel()
+								}
+								synctest.Wait()
+								var err error
+								if ownership == "owned" {
+									select {
+									case err = <-done:
+									default:
+										t.Error("cancellation did not close the owned input to release its initial read")
+										// Release the old implementation without leaking its blocked read.
+										pipe.Close()
+										err = <-done
+									}
+									if got := input.closes.Load(); got != 1 {
+										t.Errorf("owned reader closes=%d, want 1", got)
+									}
+								} else {
+									select {
+									case <-done:
+										t.Fatal("returned ownership while borrowed input was still being read")
+									default:
+									}
+									if input.closes.Load() != 0 {
+										t.Error("SDK closed borrowed input")
+									}
+									if _, err := writer.Write([]byte("Alice,30\n")); err != nil {
+										t.Fatal(err)
+									}
+									if err := writer.Close(); err != nil {
+										t.Fatal(err)
+									}
+									err = <-done
+									var p [1]byte
+									if _, err := pipe.Read(p[:]); err != io.EOF {
+										t.Errorf("borrowed input did not remain open: %v", err)
+									}
+								}
+								if !errors.Is(err, ctx.Err()) {
+									t.Errorf("cancellation error=%v, want %v", err, ctx.Err())
+								}
+								if requests.Load() != 0 {
+									t.Error("canceled initial read attempted an upload or ingestion request")
+								}
+							})
+						})
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestFromReaderCancellationWaitsForActiveRead(t *testing.T) {
+	for _, mode := range []string{"queued", "managed", "managed-queued"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				blocked := &blockedStreamingReader{started: make(chan struct{}), release: make(chan struct{})}
+				input := &trackedTestStream{Reader: io.MultiReader(blocked)}
+				var requests atomic.Int32
+				client := newReaderCancellationClient(t, mode, ingestoptions.UploadMethodStorage, &requests)
+				done := make(chan error, 1)
+				go func() {
+					_, err := client.FromReader(ctx, input, Database("db"), Table("table"), WithLeaveOpen(false))
+					done <- err
+				}()
+				<-blocked.started
+				cancel()
+				synctest.Wait()
+				// This reader's Close does not unblock Read; cancellation must still close it,
+				// but must not return ownership until the caller releases the active read.
+				if input.closes.Load() != 1 {
+					t.Error("cancellation did not close owned input")
+				}
+				var earlyErr error
+				var returned bool
+				select {
+				case earlyErr = <-done:
+					returned = true
+					t.Error("returned while the source was still being read")
+				default:
+				}
+				close(blocked.release)
+				if !returned {
+					earlyErr = <-done
+				}
+				if !errors.Is(earlyErr, context.Canceled) {
+					t.Errorf("cancellation error=%v", earlyErr)
+				}
+				if input.closes.Load() != 1 {
+					t.Error("owned input was closed more than once")
+				}
+			})
+		})
+	}
+}
+
+type blockingClosePipeReader struct {
+	*streamingPipeReader
+	closeStarted chan struct{}
+	releaseClose chan struct{}
+}
+
+func (r *blockingClosePipeReader) Close() error {
+	_ = r.streamingPipeReader.Close()
+	close(r.closeStarted)
+	<-r.releaseClose
+	return errors.New("source close failed")
+}
+
+func TestFromReaderCancellationWaitsForClose(t *testing.T) {
+	for _, mode := range []string{"queued", "managed", "managed-queued"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				pipe, writer := io.Pipe()
+				defer pipe.Close()
+				defer writer.Close()
+				input := &blockingClosePipeReader{
+					streamingPipeReader: &streamingPipeReader{PipeReader: pipe, started: make(chan struct{})},
+					closeStarted:        make(chan struct{}),
+					releaseClose:        make(chan struct{}),
+				}
+				var requests atomic.Int32
+				client := newReaderCancellationClient(t, mode, ingestoptions.UploadMethodStorage, &requests)
+				var logs bytes.Buffer
+				logger := slog.New(slog.NewTextHandler(&logs, nil))
+				switch c := client.(type) {
+				case *QueuedIngestClient:
+					c.logger = logger
+				case *ManagedStreamingIngestClient:
+					c.logger, c.queuedClient.logger = logger, logger
+				}
+				done := make(chan error, 1)
+				go func() {
+					_, err := client.FromReader(ctx, input, Database("db"), Table("table"), WithLeaveOpen(false))
+					done <- err
+				}()
+				<-input.started
+				cancel()
+				// Let source cleanup race the cancellation callback without waiting on
+				// sync.Once's mutex, which synctest does not consider durably blocked.
+				pipe.Close()
+				<-input.closeStarted
+				var gotErr error
+				var returned bool
+				select {
+				case gotErr = <-done:
+					returned = true
+					t.Error("returned before input Close finished")
+				default:
+				}
+				close(input.releaseClose)
+				if !returned {
+					gotErr = <-done
+				}
+				if !errors.Is(gotErr, context.Canceled) {
+					t.Errorf("cancellation error=%v", gotErr)
+				}
+				if input.closes.Load() != 1 {
+					t.Error("input was closed more than once")
+				}
+				if strings.Count(logs.String(), "failed to close ingestion source") != 1 {
+					t.Errorf("close failure was not logged exactly once: %s", logs.String())
+				}
+			})
+		})
+	}
+}
+
+func TestOwnedReaderEntryPointPreservesSeeking(t *testing.T) {
+	for _, hasCloser := range []bool{false, true} {
+		t.Run(fmt.Sprintf("closer=%t", hasCloser), func(t *testing.T) {
+			original := strings.NewReader("prefix,data")
+			if _, err := original.Seek(7, io.SeekStart); err != nil {
+				t.Fatal(err)
+			}
+			var input io.Reader = original
+			if hasCloser {
+				input = readSeekCloser{original}
+			}
+			_, err := (ingestionDefaults{}).fromReader(t.Context(), input, []FileOption{WithLeaveOpen(false)},
+				func(_ context.Context, _, _ string, source ingestoptions.IngestionSource, _ *ingestoptions.IngestRequestProperties) (*ingestoptions.ExtendedIngestResponse, error) {
+					defer source.Close()
+					stream, err := source.(ingestoptions.LocalSource).Data()
+					if err != nil {
+						return nil, err
+					}
+					seeker, ok := stream.(io.Seeker)
+					if !ok {
+						t.Fatal("cancellation wrapper lost seekability")
+					}
+					if position, err := seeker.Seek(0, io.SeekCurrent); err != nil || position != 7 {
+						t.Fatalf("initial position=%d, err=%v", position, err)
+					}
+					for range 2 {
+						if _, err := seeker.Seek(0, io.SeekStart); err != nil {
+							return nil, err
+						}
+						data, err := io.ReadAll(stream)
+						if err != nil || string(data) != "prefix,data" {
+							t.Fatalf("rewound data=%q, err=%v", data, err)
+						}
+					}
+					return nil, nil
+				})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
 
 func TestStreamingSourceOwnership(t *testing.T) {
 	for _, fail := range []bool{false, true} {
@@ -144,11 +660,10 @@ func TestManagedStreamingSourceOwnership(t *testing.T) {
 				}
 				input := &trackedTestStream{Reader: reader}
 				t.Cleanup(func() { _ = input.Close() })
-				opts := []ingestoptions.StreamSourceOption{ingestoptions.WithLeaveOpen(leaveOpen)}
+				opts := []FileOption{Database("db"), Table("table"), FileFormat(ingestoptions.FormatCSV), WithLeaveOpen(leaveOpen)}
 				if tc.large {
-					opts = append(opts, ingestoptions.DontCompress())
+					opts = append(opts, DontCompress())
 				}
-				source := ingestoptions.NewStreamSource(input, ingestoptions.FormatCSV, opts...)
 				httpClient := &http.Client{Transport: endpointCorrectionTransport(func(r *http.Request) (*http.Response, error) {
 					if r.Method != http.MethodGet && input.closes.Load() != 0 {
 						t.Errorf("reader closed before %s %s completed", r.Method, r.URL.Path)
@@ -161,11 +676,11 @@ func TestManagedStreamingSourceOwnership(t *testing.T) {
 				if tc.queued {
 					client.policy = forceQueuedStreamingPolicy{client.policy}
 				}
-				result, err := client.ingestSource(context.Background(), "db", "table", source,
-					&ingestoptions.IngestRequestProperties{
+				result, err := client.FromReader(context.Background(), input, append(opts,
+					RequestProperties(&ingestoptions.IngestRequestProperties{
 						IngestionMappingRef: "CSVMapping",
 						IngestionMapping:    []ingestoptions.ColumnMapping{{Name: "name"}},
-					})
+					}))...)
 				if tc.fail {
 					if err == nil || result != nil {
 						t.Fatalf("expected ingestion failure, got result=%v err=%v", result, err)

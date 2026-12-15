@@ -26,7 +26,8 @@ type IngestClient interface {
 	FromFile(ctx context.Context, path string, options ...FileOption) (*ingestoptions.ExtendedIngestResponse, error)
 
 	// FromReader ingests a reader, which remains caller-owned and open by default.
-	// WithLeaveOpen(false) closes them when the call returns, regardless of route.
+	// WithLeaveOpen(false) closes it when ingestion finishes, or earlier to unblock
+	// cancellation or upload failure. Close must unblock Read to interrupt it.
 	// Nil and typed-nil readers return a permanent SDK argument error.
 	FromReader(ctx context.Context, reader io.Reader, options ...FileOption) (*ingestoptions.ExtendedIngestResponse, error)
 
