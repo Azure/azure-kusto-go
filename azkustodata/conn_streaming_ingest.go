@@ -7,6 +7,7 @@ import (
 	"github.com/google/uuid"
 	"io"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -20,12 +21,26 @@ var (
 )
 
 func (c *Conn) StreamIngest(ctx context.Context, db, table string, payload io.Reader, format DataFormatForStreaming, mappingName string, clientRequestId string, isBlobUri bool) error {
+	var closeablePayload io.ReadCloser
+	var ok bool
+	if closeablePayload, ok = payload.(io.ReadCloser); !ok {
+		closeablePayload = io.NopCloser(payload)
+	}
+
 	streamUrl, err := url.Parse(c.endStreamIngest.String())
 	if err != nil {
+		closeRequestBody(closeablePayload)
 		return errors.ES(errors.OpIngestStream, errors.KClientArgs, "could not parse the stream endpoint(%s): %s", c.endStreamIngest.String(), err).SetNoRetry()
+	}
+	for _, name := range []string{db, table} {
+		if !isValidStreamingPathSegment(name) {
+			closeRequestBody(closeablePayload)
+			return errors.ES(errors.OpIngestStream, errors.KClientArgs, "invalid database or table name for streaming ingestion: %q", name).SetNoRetry()
+		}
 	}
 	path, err := url.JoinPath(streamUrl.Path, db, table)
 	if err != nil {
+		closeRequestBody(closeablePayload)
 		return errors.ES(errors.OpIngestStream, errors.KClientArgs, "could not join the stream endpoint(%s) with the db(%s) and table(%s): %s", c.endStreamIngest.String(), db, table, err).SetNoRetry()
 	}
 	streamUrl.Path = path
@@ -39,12 +54,6 @@ func (c *Conn) StreamIngest(ctx context.Context, db, table string, payload io.Re
 		qv.Add("sourceKind", "uri")
 	}
 	streamUrl.RawQuery = qv.Encode()
-
-	var closeablePayload io.ReadCloser
-	var ok bool
-	if closeablePayload, ok = payload.(io.ReadCloser); !ok {
-		closeablePayload = io.NopCloser(payload)
-	}
 
 	if clientRequestId == "" {
 		clientRequestId = "KGC.executeStreaming;" + uuid.New().String()
@@ -76,4 +85,9 @@ func (c *Conn) StreamIngest(ctx context.Context, db, table string, payload io.Re
 	}
 
 	return nil
+}
+
+// isValidStreamingPathSegment reports whether name can be used as a single segment of the streaming ingestion URL path.
+func isValidStreamingPathSegment(name string) bool {
+	return name != "." && name != ".." && !strings.ContainsAny(name, "/\\")
 }

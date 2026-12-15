@@ -72,6 +72,9 @@ func (b *Builder) AddDynamic(v interface{}) *Builder {
 	return b.AddValue(value.DynamicFromInterface(v))
 }
 
+// AddSerializedDynamic adds a dynamic value from its serialized Kusto dynamic literal text (for example JSON, or a literal
+// such as ['a', 'b']), which is written into the query as is. The value must come from a trusted source; use
+// AddDynamic for untrusted data, which serializes it as JSON.
 func (b *Builder) AddSerializedDynamic(v []byte) *Builder {
 	return b.AddValue(value.NewDynamic(v))
 }

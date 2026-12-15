@@ -455,6 +455,21 @@ func TestTrustedEndpointWithPortIsAccepted(t *testing.T) {
 	assert.Equal(t, []string{"Bearer secret-token"}, rt.authHeaders)
 }
 
+func TestStreamIngestRejectsInvalidPathSegments(t *testing.T) {
+	t.Parallel()
+	rt := &recordingTransport{}
+	client := newRecordingClient(t, "https://streampath.westus.kusto.windows.net", rt)
+
+	for _, names := range [][2]string{{"..", "t"}, {"db", ".."}, {".", "t"}, {"a/b", "t"}, {"db", `a\b`}} {
+		payload := &closeRecorder{Reader: strings.NewReader("a")}
+		err := client.conn.(*Conn).StreamIngest(context.Background(), names[0], names[1], payload, testStreamFormat{}, "", "", false)
+		require.Error(t, err, "%v", names)
+		assert.Contains(t, err.Error(), "invalid database or table name")
+		assert.True(t, payload.closed.Load(), "payload must be closed so a streaming compressor is not blocked")
+	}
+	assert.Empty(t, rt.paths, "no request must be sent")
+}
+
 type countingCredential struct {
 	calls atomic.Int32
 }

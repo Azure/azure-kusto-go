@@ -115,6 +115,12 @@ func (m *Managed) FromFile(ctx context.Context, fPath string, options ...FileOpt
 		return nil, err
 	}
 
+	// prepFileAndProps has already rejected invalid names, and does not open the file when the destination
+	// cannot be streamed to.
+	if streamable, _ := checkStreamingDestination(&props); !streamable {
+		return m.queued.fromFile(ctx, fPath, []FileOption{}, props)
+	}
+
 	if !local {
 		var size int64
 		var compressionTypeForEstimation ingestoptions.CompressionType
@@ -163,6 +169,15 @@ func (m *Managed) FromReader(ctx context.Context, reader io.Reader, options ...F
 		if err != nil {
 			return nil, err
 		}
+	}
+
+	// Checked before the payload is read or an ingestion method is chosen.
+	streamable, err := checkStreamingDestination(&props)
+	if err != nil {
+		return nil, err
+	}
+	if !streamable {
+		return m.queued.fromReader(ctx, reader, []FileOption{}, props)
 	}
 
 	return m.managedStreamImpl(ctx, io.NopCloser(reader), props)
