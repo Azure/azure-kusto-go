@@ -5,6 +5,47 @@ package ingestoptions
 
 import "testing"
 
+func TestBlobCompressionPreservesEncodedSemicolons(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		path        string
+		options     []BlobSourceOption
+		compression CompressionType
+	}{
+		{"gzip", "https://storage/data%3B2026.csv.gz", nil, CompressionGZip},
+		{"zip-lowercase-escape", "https://storage/data%3b2026.csv.ZIP", nil, CompressionZip},
+		{"gzip-alias", "https://storage/data%3B2026.csv.GZIP", nil, CompressionGZip},
+		{"encoded-extension", "https://storage/data%3B2026%2Ecsv%2Egz", nil, CompressionGZip},
+		{"multiple-encoded-semicolons", "https://storage/data%3B2026%3Bpart.csv.gz", nil, CompressionGZip},
+		{"token-auth", "https://storage/data%3B2026.csv.gz;token=first;second", nil, CompressionGZip},
+		{"managed-identity-auth", "https://storage/data%3b2026.csv.zip;managed_identity=system", nil, CompressionZip},
+		{"shared-key-auth", "https://storage/data%3B2026.csv.gz;a2V5", nil, CompressionGZip},
+		{"query-auth", "https://storage/data%3B2026.csv.gz?sig=test&filename=other.zip", nil, CompressionGZip},
+		{"literal-semicolon-with-query", "https://storage/data;2026.csv.gz?sig=test", nil, CompressionGZip},
+		{"literal-auth-suffix", "https://storage/data.csv.zip;token=first;second", nil, CompressionZip},
+		{"uncompressed", "https://storage/data%3B2026.csv;token=first", nil, CompressionNone},
+		{"double-encoded-semicolon", "https://storage/data%253B2026.csv.gz", nil, CompressionGZip},
+		{"no-double-decoding", "https://storage/data%3B2026.csv%252Egz", nil, CompressionNone},
+		{"fragment", "https://storage/data%3B2026.csv.gz#other.zip", nil, CompressionGZip},
+		{"explicit-none", "https://storage/data%3B2026.csv.gz", []BlobSourceOption{WithBlobCompression(CompressionNone)}, CompressionNone},
+		{"explicit-zip", "https://storage/data%3B2026.csv.gz", []BlobSourceOption{WithBlobCompression(CompressionZip)}, CompressionZip},
+		{"explicit-gzip", "https://storage/data%3B2026.csv.zip", []BlobSourceOption{WithBlobCompression(CompressionGZip)}, CompressionGZip},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source, err := NewBlobSource(tc.path, FormatUnknown, tc.options...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if source.CompressionType() != tc.compression {
+				t.Errorf("compression = %v, want %v", source.CompressionType(), tc.compression)
+			}
+			if source.BlobPath() != tc.path {
+				t.Fatal("compression inference changed the original blob URI")
+			}
+		})
+	}
+}
+
 func TestFileCompressionPrecedence(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

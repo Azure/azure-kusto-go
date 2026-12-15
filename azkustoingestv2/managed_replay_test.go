@@ -340,14 +340,19 @@ func TestManagedBlobSizeRouting(t *testing.T) {
 	const threshold int64 = 4 * 1024 * 1024
 	const azureBlob = "https://account.blob.core.windows.net/container/data.csv"
 	for _, tc := range []struct {
-		name        string
-		uri         string
-		size        int64
-		known       bool
-		compression *ingestoptions.CompressionType
-		queued      bool
-		skipFetch   bool
-		policyQueue bool
+		name            string
+		uri             string
+		size            int64
+		known           bool
+		compression     *ingestoptions.CompressionType
+		wantCompression *ingestoptions.CompressionType
+		format          ingestoptions.DataFormat
+		queued          bool
+		skipFetch       bool
+		policyQueue     bool
+		fromFile        bool
+		headTarget      string
+		headAuth        string
 	}{
 		{name: "gzip-boundary", uri: azureBlob + ".gz?sig=test-sas", size: threshold},
 		{name: "gzip-above-boundary", uri: azureBlob + ".gz?sig=test-sas", size: threshold + 1, queued: true},
@@ -361,8 +366,10 @@ func TestManagedBlobSizeRouting(t *testing.T) {
 			compression: blobCompression(ingestoptions.CompressionNone)},
 		{name: "known-compressed-size", uri: azureBlob + ".gz?sig=test-sas", size: threshold + 1, known: true, queued: true},
 		{name: "known-uncompressed-size", uri: azureBlob + "?sig=test-sas", size: (threshold + 1) * 11, known: true, queued: true},
-		{name: "shared-key-size", uri: azureBlob + ";a2V5", size: (threshold + 1) * 11, queued: true},
-		{name: "shared-key-compressed-size", uri: azureBlob + ".gz;a2V5", size: threshold + 1, queued: true},
+		{name: "shared-key-size", uri: azureBlob + ";a2V5", size: (threshold + 1) * 11, queued: true,
+			headAuth: "shared-key", headTarget: "/container/data.csv"},
+		{name: "shared-key-compressed-size", uri: azureBlob + ".gz;a2V5", size: threshold + 1, queued: true,
+			headAuth: "shared-key", headTarget: "/container/data.csv.gz"},
 		{name: "non-azure-unknown", uri: "https://storage.example/container/data.csv.gz", skipFetch: true},
 		{name: "managed-identity-unknown", uri: azureBlob + ";managed_identity=system", skipFetch: true},
 		{name: "token-unknown", uri: azureBlob + ";token=storage-token", skipFetch: true},
@@ -370,6 +377,114 @@ func TestManagedBlobSizeRouting(t *testing.T) {
 			compression: blobCompression(ingestoptions.CompressionGZip), size: threshold + 1, known: true, queued: true},
 		{name: "known-inferred-service-authenticated-size", uri: azureBlob + ".gz;managed_identity=system",
 			size: threshold + 1, known: true, queued: true},
+		{name: "encoded-semicolon-gzip", uri: "https://storage.example/data%3B2026.json.gz",
+			size: 5 * 1024 * 1024, known: true, queued: true, format: ingestoptions.FormatJSON,
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
+		{name: "encoded-semicolon-zip", uri: "https://storage.example/data%3b2026.json.ZIP",
+			size: 5 * 1024 * 1024, known: true, queued: true, format: ingestoptions.FormatJSON,
+			wantCompression: blobCompression(ingestoptions.CompressionZip)},
+		{name: "encoded-semicolon-gzip-alias", uri: "https://storage.example/data%3B2026.json.GZIP",
+			size: 5 * 1024 * 1024, known: true, queued: true, format: ingestoptions.FormatJSON,
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
+		{name: "encoded-semicolon-encoded-extension", uri: "https://storage.example/data%3B2026%2Ejson%2Egz",
+			size: 5 * 1024 * 1024, known: true, queued: true, format: ingestoptions.FormatJSON,
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
+		{name: "encoded-semicolon-token", uri: "https://storage.example/data%3B2026.json.gz;token=first;second",
+			size: 5 * 1024 * 1024, known: true, queued: true, format: ingestoptions.FormatJSON,
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
+		{name: "encoded-semicolon-managed-identity", uri: "https://storage.example/data%3B2026.json.gz;managed_identity=system",
+			size: 5 * 1024 * 1024, known: true, queued: true, format: ingestoptions.FormatJSON,
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
+		{name: "encoded-semicolon-query", uri: "https://storage.example/data%3B2026.json.gz?sig=test-sas",
+			size: 5 * 1024 * 1024, known: true, queued: true, format: ingestoptions.FormatJSON,
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
+		{name: "encoded-semicolon-uncompressed", uri: "https://storage.example/data%3B2026.json",
+			size: 5 * 1024 * 1024, known: true, format: ingestoptions.FormatJSON,
+			wantCompression: blobCompression(ingestoptions.CompressionNone)},
+		{name: "encoded-semicolon-explicit-none", uri: "https://storage.example/data%3B2026.json.gz",
+			size: 5 * 1024 * 1024, known: true, format: ingestoptions.FormatJSON,
+			compression: blobCompression(ingestoptions.CompressionNone), wantCompression: blobCompression(ingestoptions.CompressionNone)},
+		{name: "encoded-semicolon-explicit-zip", uri: "https://storage.example/data%3B2026.json.gz",
+			size: 5 * 1024 * 1024, known: true, queued: true, format: ingestoptions.FormatJSON,
+			compression: blobCompression(ingestoptions.CompressionZip), wantCompression: blobCompression(ingestoptions.CompressionZip)},
+		{name: "encoded-semicolon-below-boundary", uri: "https://storage.example/data%3B2026.json.gz",
+			size: threshold - 1, known: true, format: ingestoptions.FormatJSON,
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
+		{name: "encoded-semicolon-boundary", uri: "https://storage.example/data%3B2026.json.gz",
+			size: threshold, known: true, format: ingestoptions.FormatJSON,
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
+		{name: "encoded-semicolon-above-boundary", uri: "https://storage.example/data%3B2026.json.gz",
+			size: threshold + 1, known: true, queued: true, format: ingestoptions.FormatJSON,
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
+		{name: "auto-encoded-gzip", uri: "https://account.blob.core.windows.net/container/data%3B2026.json.gz",
+			size: 5 * 1024 * 1024, queued: true, format: ingestoptions.FormatJSON, fromFile: true,
+			headAuth: "anonymous", headTarget: "/container/data%3B2026.json.gz",
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
+		{name: "auto-encoded-zip", uri: "https://account.blob.core.windows.net/container/data%3b2026.json.ZIP",
+			size: 5 * 1024 * 1024, queued: true, format: ingestoptions.FormatJSON, fromFile: true,
+			headAuth: "anonymous", headTarget: "/container/data%3b2026.json.ZIP",
+			wantCompression: blobCompression(ingestoptions.CompressionZip)},
+		{name: "auto-encoded-gzip-alias", uri: "https://account.blob.core.windows.net/container/data%3B2026.json.GZIP",
+			size: 5 * 1024 * 1024, queued: true, format: ingestoptions.FormatJSON, fromFile: true,
+			headAuth: "anonymous", headTarget: "/container/data%3B2026.json.GZIP",
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
+		{name: "auto-encoded-extension", uri: "https://account.blob.core.windows.net/container/data%3B2026%2Ejson%2Egz",
+			size: 5 * 1024 * 1024, queued: true, format: ingestoptions.FormatJSON, fromFile: true,
+			headAuth: "anonymous", headTarget: "/container/data%3B2026%2Ejson%2Egz",
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
+		{name: "auto-encoded-shared-key", uri: "https://account.blob.core.windows.net/container/data%3B2026.json.gz;a2V5",
+			size: 5 * 1024 * 1024, queued: true, format: ingestoptions.FormatJSON, fromFile: true,
+			headAuth: "shared-key", headTarget: "/container/data%3B2026.json.gz",
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
+		{name: "auto-encoded-path-and-key", uri: "https://account.blob.core.windows.net/container/folder%2Fdata%3B2026.json.gz;%2B%2F8%3D",
+			size: 5 * 1024 * 1024, queued: true, format: ingestoptions.FormatJSON, fromFile: true,
+			headAuth: "shared-key", headTarget: "/container/folder%2Fdata%3B2026.json.gz",
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
+		{name: "auto-shared-key-literal-plus", uri: "https://account.blob.core.windows.net/container/data%3B2026.json.gz;+/8%3D",
+			size: 5 * 1024 * 1024, queued: true, format: ingestoptions.FormatJSON, fromFile: true,
+			headAuth: "shared-key", headTarget: "/container/data%3B2026.json.gz",
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
+		{name: "auto-shared-key-encoded-path", uri: "https://account.blob.core.windows.net/container/folder%2Fdata%252Ejson.gz;a2V5",
+			size: 5 * 1024 * 1024, queued: true, fromFile: true,
+			headAuth: "shared-key", headTarget: "/container/folder%2Fdata%252Ejson.gz",
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
+		{name: "auto-encoded-sas", uri: "https://account.blob.core.windows.net/container/data%3B2026.json.gz?sig=test-sas&sr=b",
+			size: 5 * 1024 * 1024, queued: true, format: ingestoptions.FormatJSON, fromFile: true,
+			headTarget:      "/container/data%3B2026.json.gz?sig=test-sas&sr=b",
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
+		{name: "auto-literal-semicolon-sas", uri: "https://account.blob.core.windows.net/container/data;2026.json.gz?sig=test-sas",
+			size: 5 * 1024 * 1024, queued: true, format: ingestoptions.FormatJSON, fromFile: true,
+			headTarget:      "/container/data;2026.json.gz?sig=test-sas",
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
+		{name: "auto-double-encoded-semicolon", uri: "https://account.blob.core.windows.net/container/data%253B2026.json.gz",
+			size: 5 * 1024 * 1024, queued: true, format: ingestoptions.FormatJSON, fromFile: true,
+			headAuth: "anonymous", headTarget: "/container/data%253B2026.json.gz",
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
+		{name: "auto-encoded-uncompressed", uri: "https://account.blob.core.windows.net/container/data%3B2026.json",
+			size: 5 * 1024 * 1024, format: ingestoptions.FormatJSON, fromFile: true,
+			headAuth: "anonymous", headTarget: "/container/data%3B2026.json",
+			wantCompression: blobCompression(ingestoptions.CompressionNone)},
+		{name: "auto-encoded-explicit-none", uri: "https://account.blob.core.windows.net/container/data%3B2026.json.gz",
+			size: 5 * 1024 * 1024, format: ingestoptions.FormatJSON, fromFile: true,
+			headAuth: "anonymous", headTarget: "/container/data%3B2026.json.gz",
+			compression: blobCompression(ingestoptions.CompressionNone), wantCompression: blobCompression(ingestoptions.CompressionNone)},
+		{name: "auto-encoded-boundary", uri: "https://account.blob.core.windows.net/container/data%3B2026.json.gz",
+			size: threshold, format: ingestoptions.FormatJSON, fromFile: true,
+			headAuth: "anonymous", headTarget: "/container/data%3B2026.json.gz",
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
+		{name: "auto-encoded-above-boundary", uri: "https://account.blob.core.windows.net/container/data%3B2026.json.gz",
+			size: threshold + 1, queued: true, format: ingestoptions.FormatJSON, fromFile: true,
+			headAuth: "anonymous", headTarget: "/container/data%3B2026.json.gz",
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
+		{name: "public-known-size-skips-encoded-lookup", uri: "https://account.blob.core.windows.net/container/data%3B2026.json.gz",
+			size: 5 * 1024 * 1024, known: true, queued: true, format: ingestoptions.FormatJSON, fromFile: true,
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
+		{name: "public-encoded-token-skips-lookup", uri: "https://account.blob.core.windows.net/container/data%3B2026.json.gz;token=service-token",
+			skipFetch: true, format: ingestoptions.FormatJSON, fromFile: true,
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
+		{name: "public-encoded-managed-identity-skips-lookup", uri: "https://account.blob.core.windows.net/container/data%3B2026.json.gz;managed_identity=system",
+			skipFetch: true, format: ingestoptions.FormatJSON, fromFile: true,
+			wantCompression: blobCompression(ingestoptions.CompressionGZip)},
 		{name: "queued-policy-skips-properties", uri: azureBlob + "?sig=test-sas", skipFetch: true, policyQueue: true, queued: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -377,9 +492,16 @@ func TestManagedBlobSizeRouting(t *testing.T) {
 			if tc.compression != nil {
 				opts = append(opts, ingestoptions.WithBlobCompression(*tc.compression))
 			}
-			source, err := ingestoptions.NewBlobSource(tc.uri, ingestoptions.FormatCSV, opts...)
+			source, err := ingestoptions.NewBlobSource(tc.uri, ingestoptions.FormatUnknown, opts...)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if tc.wantCompression != nil && source.CompressionType() != *tc.wantCompression {
+				t.Errorf("compression = %v, want %v", source.CompressionType(), *tc.wantCompression)
+			}
+			wantFormat := tc.format
+			if wantFormat == ingestoptions.FormatUnknown {
+				wantFormat = ingestoptions.FormatCSV
 			}
 			if tc.known {
 				source.BlobExactSize = tc.size
@@ -393,12 +515,22 @@ func TestManagedBlobSizeRouting(t *testing.T) {
 					if r.Method != http.MethodHead || r.Header.Get("Authorization") == "Bearer kusto-token" {
 						t.Errorf("invalid storage properties request: method=%s headers=%v", r.Method, r.Header)
 					}
-					if strings.Contains(tc.uri, ";a2V5") {
-						if !strings.HasPrefix(r.Header.Get("Authorization"), "SharedKey account:") || strings.Contains(r.URL.Path, ";") {
+					if tc.headTarget != "" && r.URL.RequestURI() != tc.headTarget {
+						t.Errorf("HEAD target = %q, want %q", r.URL.RequestURI(), tc.headTarget)
+					}
+					switch tc.headAuth {
+					case "shared-key":
+						if !strings.HasPrefix(r.Header.Get("Authorization"), "SharedKey account:") {
 							t.Error("shared key was not applied exclusively as storage authentication")
 						}
-					} else if r.Header.Get("Authorization") != "" || r.URL.Query().Get("sig") != "test-sas" {
-						t.Error("properties request did not retain SAS-only authentication")
+					case "anonymous":
+						if r.Header.Get("Authorization") != "" {
+							t.Error("public blob properties request acquired authentication")
+						}
+					default:
+						if r.Header.Get("Authorization") != "" || r.URL.Query().Get("sig") != "test-sas" {
+							t.Error("properties request did not retain SAS-only authentication")
+						}
 					}
 					headers.Set("Content-Length", strconv.FormatInt(tc.size, 10))
 				} else {
@@ -414,8 +546,9 @@ func TestManagedBlobSizeRouting(t *testing.T) {
 						if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 							return nil, err
 						}
-						if payload["SourceUri"] != tc.uri || r.Header.Get("Content-Encoding") != "" {
-							t.Error("streaming changed the blob URI or compressed its JSON body")
+						if payload["SourceUri"] != tc.uri || r.Header.Get("Content-Encoding") != "" ||
+							r.URL.Query().Get("streamFormat") != string(wantFormat) {
+							t.Error("streaming changed the blob URI, format, or compressed its JSON body")
 						}
 					case "/v1/rest/ingestion/queued/db/table":
 						queued++
@@ -426,6 +559,7 @@ func TestManagedBlobSizeRouting(t *testing.T) {
 						if len(payload.Blobs) != 1 || payload.Blobs[0].URL != tc.uri ||
 							payload.Blobs[0].SourceID != source.SourceID().String() ||
 							payload.Blobs[0].RawSize != source.BlobExactSize ||
+							payload.Properties.Format != string(wantFormat) ||
 							payload.Properties.IngestionMappingRef != "CSVMapping" {
 							t.Error("size routing changed queued source metadata or mapping")
 						}
@@ -452,8 +586,20 @@ func TestManagedBlobSizeRouting(t *testing.T) {
 			if tc.policyQueue {
 				client.policy = forceQueuedStreamingPolicy{client.policy}
 			}
-			response, err := client.ingestSource(t.Context(), "db", "table", source,
-				&ingestoptions.IngestRequestProperties{IngestionMappingRef: "CSVMapping"})
+			props := &ingestoptions.IngestRequestProperties{IngestionMappingRef: "CSVMapping"}
+			var response *ingestoptions.ExtendedIngestResponse
+			if tc.fromFile {
+				options := []FileOption{Database("db"), Table("table"), WithSourceID(source.SourceID()), RequestProperties(props)}
+				if tc.compression != nil {
+					options = append(options, CompressionType(*tc.compression))
+				}
+				if tc.known {
+					options = append(options, RawDataSize(tc.size))
+				}
+				response, err = client.FromFile(t.Context(), tc.uri, options...)
+			} else {
+				response, err = client.ingestSource(t.Context(), "db", "table", source, props)
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -469,7 +615,7 @@ func TestManagedBlobSizeRouting(t *testing.T) {
 				t.Fatalf("kind=%v heads=%d streamed=%d queued=%d; want %v %d %d %d",
 					response.Kind, heads, streamed, queued, wantKind, wantHeads, wantStreamed, wantQueued)
 			}
-			if !tc.known && source.BlobExactSize != 0 {
+			if !tc.fromFile && !tc.known && source.BlobExactSize != 0 {
 				t.Error("blob size lookup mutated the caller's source")
 			}
 		})
@@ -488,7 +634,7 @@ func TestBlobSourceRejectsMalformedURI(t *testing.T) {
 }
 
 func TestManagedBlobSizeFetchFailuresDoNotIngest(t *testing.T) {
-	for _, scenario := range []string{"forbidden", "missing-length", "cancel-before-fetch", "cancel-during-fetch", "invalid-path"} {
+	for _, scenario := range []string{"forbidden", "missing-length", "cancel-before-fetch", "cancel-during-fetch", "invalid-path", "invalid-shared-key", "invalid-empty-object"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -519,6 +665,10 @@ func TestManagedBlobSizeFetchFailuresDoNotIngest(t *testing.T) {
 			uri := "https://account.blob.core.windows.net/container/data.csv?sig=test-sas"
 			if scenario == "invalid-path" {
 				uri = "https://account.blob.core.windows.net/container"
+			} else if scenario == "invalid-shared-key" {
+				uri = "https://account.blob.core.windows.net/container/data%3B2026.csv.gz;not-base64"
+			} else if scenario == "invalid-empty-object" {
+				uri = "https://account.blob.core.windows.net/container/;a2V5"
 			}
 			source, err := ingestoptions.NewBlobSource(uri, ingestoptions.FormatCSV)
 			if err != nil {
@@ -542,7 +692,7 @@ func TestManagedBlobSizeFetchFailuresDoNotIngest(t *testing.T) {
 				}
 			}
 			wantHeads := 1
-			if scenario == "cancel-before-fetch" || scenario == "invalid-path" {
+			if scenario == "cancel-before-fetch" || strings.HasPrefix(scenario, "invalid-") {
 				wantHeads = 0
 			}
 			if heads != wantHeads {

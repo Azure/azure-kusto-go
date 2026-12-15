@@ -9,6 +9,7 @@ import (
 	"io"
 
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/ingestoptions"
+	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/upload"
 	"github.com/Azure/azure-kusto-go/azkustoingestv2/internal/validation"
 )
 
@@ -63,7 +64,8 @@ func (r *managedSourceReader) Read(p []byte) (int, error) {
 
 func (s *managedLocalSource) Data() (io.ReadCloser, error) {
 	if s.remainder != nil {
-		return io.NopCloser(io.MultiReader(bytes.NewReader(s.prefix), s.remainder)), nil
+		reader := io.NopCloser(io.MultiReader(bytes.NewReader(s.prefix), s.remainder))
+		return upload.PreserveReadAborter(reader, s.raw.source), nil
 	}
 	return managedReplayReader{bytes.NewReader(s.prefix)}, nil
 }

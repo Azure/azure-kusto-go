@@ -21,6 +21,17 @@ type uploadReadAborter interface {
 	abortUploadRead()
 }
 
+// PreserveReadAborter forwards an owner's abort capability through a borrowed reader.
+func PreserveReadAborter(reader io.ReadCloser, owner io.Reader) io.ReadCloser {
+	if aborter, ok := owner.(uploadReadAborter); ok {
+		return struct {
+			io.ReadCloser
+			ReadAborter
+		}{reader, aborter.abortUploadRead}
+	}
+	return reader
+}
+
 type uploadAttemptReader struct {
 	reader io.Reader
 	abort  func()

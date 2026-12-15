@@ -36,21 +36,36 @@ func fetchManagedBlobSize(ctx context.Context, blobPath string, httpClient *http
 	if parsed.Scheme != "https" {
 		return 0, fmt.Errorf("blob URI scheme must be https")
 	}
-	parts := strings.SplitN(strings.TrimLeft(parsed.Path, "/"), "/", 2)
+	escapedPath := parsed.EscapedPath()
+	var escapedKey string
+	var hasSharedKey bool
+	if parsed.RawQuery == "" {
+		escapedPath, escapedKey, hasSharedKey = strings.Cut(escapedPath, ";")
+	}
+	// Split literal authentication suffixes before decoding filename characters.
+	objectPath, err := url.PathUnescape(escapedPath)
+	if err != nil {
+		return 0, fmt.Errorf("decode blob path: %w", err)
+	}
+	parts := strings.SplitN(strings.TrimLeft(objectPath, "/"), "/", 2)
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return 0, fmt.Errorf("blob URI must contain a container and blob name")
 	}
 
 	options := &blob.ClientOptions{ClientOptions: azcore.ClientOptions{Transport: httpClient}}
 	var client *blob.Client
-	if objectPath, key, ok := strings.Cut(parsed.Path, ";"); ok && parsed.RawQuery == "" {
+	if hasSharedKey {
+		key, err := url.PathUnescape(escapedKey)
+		if err != nil {
+			return 0, fmt.Errorf("decode blob shared key: %w", err)
+		}
 		account, _, _ := strings.Cut(parsed.Hostname(), ".")
 		credential, err := blob.NewSharedKeyCredential(account, key)
 		if err != nil {
 			return 0, err
 		}
 		parsed.Path = objectPath
-		parsed.RawPath = ""
+		parsed.RawPath = escapedPath
 		client, err = blob.NewClientWithSharedKeyCredential(parsed.String(), credential, options)
 		if err != nil {
 			return 0, err

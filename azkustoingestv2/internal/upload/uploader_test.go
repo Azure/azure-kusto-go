@@ -511,22 +511,35 @@ func (r *uploadReadNotifier) Read(p []byte) (int, error) {
 	return r.Reader.Read(p)
 }
 
-func TestCompressedUploadHTTPRetryPreservesSource(t *testing.T) {
+func TestUploadHTTPRetryPreservesSource(t *testing.T) {
 	payload := make([]byte, int(ingestoptions.UploadBlockSizeBytes)+128*1024)
 	rand.NewChaCha8([32]byte{}).Read(payload)
-	for _, method := range []ingestoptions.UploadMethod{ingestoptions.UploadMethodStorage, ingestoptions.UploadMethodLake} {
-		t.Run(method.String(), func(t *testing.T) {
+	for _, tc := range []struct {
+		method   ingestoptions.UploadMethod
+		compress bool
+	}{
+		{ingestoptions.UploadMethodStorage, false},
+		{ingestoptions.UploadMethodStorage, true},
+		{ingestoptions.UploadMethodLake, false},
+		{ingestoptions.UploadMethodLake, true},
+	} {
+		method := tc.method
+		t.Run(fmt.Sprintf("%s/gzip=%t", method, tc.compress), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				pipe, writer := io.Pipe()
 				defer pipe.Close()
 				defer writer.Close()
 				input := &uploadReadNotifier{Reader: pipe, started: make(chan struct{})}
 				var aborts atomic.Int32
+				var sourceOptions []ingestoptions.StreamSourceOption
+				if !tc.compress {
+					sourceOptions = append(sourceOptions, ingestoptions.DontCompress())
+				}
 				source := struct {
 					ingestoptions.LocalSource
 					ReadAborter
 				}{
-					ingestoptions.NewStreamSource(io.NopCloser(io.MultiReader(bytes.NewReader(payload), input)), ingestoptions.FormatCSV),
+					ingestoptions.NewStreamSource(io.NopCloser(io.MultiReader(bytes.NewReader(payload), input)), ingestoptions.FormatCSV, sourceOptions...),
 					func() { aborts.Add(1); pipe.Close() },
 				}
 				u := newTestUploader(t, method, []string{"https://example.test/workspace/folder"}, WithUploaderMaxConcurrency(2))
@@ -628,14 +641,20 @@ func TestCompressedUploadHTTPRetryPreservesSource(t *testing.T) {
 				if got.err != nil || got.blob == nil || aborts.Load() != 0 {
 					t.Fatalf("HTTP retry did not recover without closing input: blob=%v err=%v aborts=%d", got.blob, got.err, aborts.Load())
 				}
-				gzipReader, err := gzip.NewReader(bytes.NewReader(uploaded))
-				if err != nil {
-					t.Fatal(err)
+				data := uploaded
+				if tc.compress {
+					gzipReader, err := gzip.NewReader(bytes.NewReader(uploaded))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer gzipReader.Close()
+					data, err = io.ReadAll(gzipReader)
+					if err != nil {
+						t.Fatal(err)
+					}
 				}
-				defer gzipReader.Close()
-				data, err := io.ReadAll(gzipReader)
-				if err != nil || !bytes.Equal(data, payload) {
-					t.Fatalf("HTTP retry truncated or changed the upload: bytes=%d want=%d err=%v", len(data), len(payload), err)
+				if !bytes.Equal(data, payload) {
+					t.Fatalf("HTTP retry truncated or changed the upload: bytes=%d want=%d", len(data), len(payload))
 				}
 			})
 		})

@@ -57,18 +57,35 @@ type uploadCloseFunc func() error
 
 func (close uploadCloseFunc) Close() error { return close() }
 
-func TestCompressedUploadShutdown(t *testing.T) {
+func TestUploadShutdown(t *testing.T) {
 	payload := make([]byte, int(ingestoptions.UploadBlockSizeBytes)+128*1024)
 	rand.NewChaCha8([32]byte{}).Read(payload)
-	for _, mode := range []string{"queued", "managed-queued"} {
+	for _, scenario := range []struct {
+		name    string
+		mode    string
+		options []FileOption
+	}{
+		{"queued", "queued", nil},
+		{"managed-queued", "managed-queued", nil},
+		{"queued-dont-compress", "queued", []FileOption{DontCompress()}},
+		{"queued-gzip-input", "queued", []FileOption{CompressionType(ingestoptions.CompressionGZip)}},
+		{"queued-zip-input", "queued", []FileOption{CompressionType(ingestoptions.CompressionZip)}},
+		{"queued-binary", "queued", []FileOption{FileFormat(ingestoptions.FormatParquet)}},
+		{"managed-large-dont-compress", "managed-large", []FileOption{DontCompress()}},
+		{"managed-large-gzip-input", "managed-large", []FileOption{CompressionType(ingestoptions.CompressionGZip)}},
+		{"managed-large-zip-input", "managed-large", []FileOption{CompressionType(ingestoptions.CompressionZip)}},
+		{"managed-large-binary", "managed-large", []FileOption{FileFormat(ingestoptions.FormatParquet)}},
+		{"managed-large-gzip", "managed-large", nil},
+	} {
 		for _, method := range []ingestoptions.UploadMethod{ingestoptions.UploadMethodStorage, ingestoptions.UploadMethodLake} {
 			for _, ownership := range []string{"default", "borrowed", "owned"} {
 				for _, seekable := range []bool{false, true} {
-					for _, failure := range []string{"http-error", "transport-error", "upload-timeout", "close-error", "close-does-not-unblock"} {
-						if seekable && failure != "http-error" || strings.HasPrefix(failure, "close-") && ownership != "owned" {
+					for _, failure := range []string{"http-error", "transport-error", "upload-timeout", "idle-timeout", "close-error", "close-does-not-unblock"} {
+						if seekable && (failure != "http-error" || scenario.mode == "managed-large") ||
+							strings.HasPrefix(failure, "close-") && ownership != "owned" {
 							continue
 						}
-						t.Run(fmt.Sprintf("%s/%s/%s/seekable=%t/%s", mode, method, ownership, seekable, failure), func(t *testing.T) {
+						t.Run(fmt.Sprintf("%s/%s/%s/seekable=%t/%s", scenario.name, method, ownership, seekable, failure), func(t *testing.T) {
 							synctest.Test(t, func(t *testing.T) {
 								ctx, cancel := context.WithCancel(t.Context())
 								defer cancel()
@@ -129,15 +146,24 @@ func TestCompressedUploadShutdown(t *testing.T) {
 										if failure == "transport-error" {
 											return nil, transportErr
 										}
+										if failure == "idle-timeout" {
+											status := http.StatusCreated
+											if method == ingestoptions.UploadMethodLake {
+												status = http.StatusAccepted
+											}
+											return &http.Response{StatusCode: status, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
+										}
 										return &http.Response{StatusCode: http.StatusForbidden, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
 									})}),
 								}
 								var client IngestClient
 								var err error
-								if mode == "queued" {
+								if scenario.mode == "queued" {
 									client, err = NewQueuedClient("https://localhost", options...)
 								} else {
-									options = append(options, withManagedStreamingPolicy(forceQueuedStreamingPolicy{policy.NewDefaultManagedStreamingPolicy()}))
+									if scenario.mode == "managed-queued" {
+										options = append(options, withManagedStreamingPolicy(forceQueuedStreamingPolicy{policy.NewDefaultManagedStreamingPolicy()}))
+									}
 									client, err = NewManagedStreamingClient("https://localhost", "https://localhost", options...)
 								}
 								if err != nil {
@@ -152,7 +178,7 @@ func TestCompressedUploadShutdown(t *testing.T) {
 								case *ManagedStreamingIngestClient:
 									c.logger, c.queuedClient.logger = logger, logger
 								}
-								fileOptions := []FileOption{Database("db"), Table("table")}
+								fileOptions := append([]FileOption{Database("db"), Table("table")}, scenario.options...)
 								if ownership != "default" {
 									fileOptions = append(fileOptions, WithLeaveOpen(ownership == "borrowed"))
 								}
@@ -165,7 +191,7 @@ func TestCompressedUploadShutdown(t *testing.T) {
 									done <- err
 								}()
 								<-uploadStarted
-								if failure == "upload-timeout" {
+								if strings.HasSuffix(failure, "timeout") {
 									time.Sleep(ingestoptions.BlobUploadTimeout)
 								} else if failure == "transport-error" {
 									time.Sleep(time.Minute)
@@ -175,7 +201,7 @@ func TestCompressedUploadShutdown(t *testing.T) {
 								if failure == "close-does-not-unblock" {
 									select {
 									case <-done:
-										t.Fatal("abandoned the compression worker while its input was still being read")
+										t.Fatal("abandoned the upload while its input was still being read")
 									default:
 									}
 									if input.closes.Load() != 1 {
@@ -187,7 +213,7 @@ func TestCompressedUploadShutdown(t *testing.T) {
 									select {
 									case gotErr = <-done:
 									default:
-										t.Error("failed upload did not unblock its owned input and compression worker")
+										t.Error("failed upload did not unblock its owned input")
 										writer.Close()
 										gotErr = <-done
 									}
@@ -210,7 +236,7 @@ func TestCompressedUploadShutdown(t *testing.T) {
 								if ctx.Err() != nil {
 									t.Fatal("upload failure canceled the caller's context")
 								}
-								if failure == "upload-timeout" {
+								if strings.HasSuffix(failure, "timeout") {
 									if !errors.Is(gotErr, context.DeadlineExceeded) {
 										t.Errorf("upload timeout was lost: %v", gotErr)
 									}

@@ -283,32 +283,43 @@ func (u *ContainerUploaderBase) uploadToContainer(ctx context.Context, blobPath 
 	defer cancel()
 	options := u.clientOptions
 
+	var pr *io.PipeReader
+	var pw *io.PipeWriter
+	var done chan struct{}
 	if compress {
-		pr, pw := io.Pipe()
-		done := make(chan struct{})
-		stop := func() {
-			abort := input.stop()
+		pr, pw = io.Pipe()
+		done = make(chan struct{})
+	}
+	stop := func() {
+		abort := input.stop()
+		if pw != nil {
 			// Wake the storage SDK's reader, even if a failed request has not
 			// returned from UploadStream yet. EOF preserves the HTTP failure.
 			_ = pw.Close()
-			if abort != nil {
-				abort()
-			}
 		}
-		callbackDone := make(chan struct{})
-		stopCallback := context.AfterFunc(ctx, func() {
-			defer close(callbackDone)
-			stop()
-		})
-		defer func() {
-			stop()
+		if abort != nil {
+			abort()
+		}
+	}
+	callbackDone := make(chan struct{})
+	stopCallback := context.AfterFunc(ctx, func() {
+		defer close(callbackDone)
+		stop()
+	})
+	defer func() {
+		stop()
+		if pr != nil {
 			_ = pr.Close()
-			if !stopCallback() {
-				<-callbackDone
-			}
+		}
+		if !stopCallback() {
+			<-callbackDone
+		}
+		if done != nil {
 			<-done
-		}()
-		options.PerCallPolicies = append(slices.Clone(options.PerCallPolicies), uploadFailurePolicy{stop: stop})
+		}
+	}()
+	options.PerCallPolicies = append(slices.Clone(options.PerCallPolicies), uploadFailurePolicy{stop: stop})
+	if compress {
 		go func(input io.Reader) {
 			defer close(done)
 			gw := gzip.NewWriter(pw)

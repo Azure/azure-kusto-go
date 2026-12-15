@@ -84,10 +84,12 @@ func NewBlobSource(blobPath string, format DataFormat, opts ...BlobSourceOption)
 	if err != nil {
 		return nil, fmt.Errorf("invalid blob URI: %w", err)
 	}
-	compressionPath := parsed.Path
+	compressionPath := parsed.EscapedPath()
 	if parsed.RawQuery == "" {
 		compressionPath, _, _ = strings.Cut(compressionPath, ";")
 	}
+	// EscapedPath returns valid escapes; decode after stripping literal authentication suffixes.
+	compressionPath, _ = url.PathUnescape(compressionPath)
 	s.compressionType = detectCompressionFromPath(compressionPath)
 	for _, opt := range opts {
 		opt(s)

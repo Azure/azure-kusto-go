@@ -116,9 +116,10 @@ type DefaultConfigurationCache struct {
 	refreshInterval    time.Duration
 	skipSecurityChecks bool
 
-	mu    sync.RWMutex
-	cache *cachedData
-	done  chan struct{}
+	mu       sync.RWMutex
+	cache    *cachedData
+	inflight chan struct{}
+	done     chan struct{}
 }
 
 // DefaultConfigurationCacheOption configures a DefaultConfigurationCache.
@@ -150,6 +151,9 @@ func NewDefaultConfigurationCache(
 
 // GetConfiguration returns the cached configuration, refreshing if needed.
 func (c *DefaultConfigurationCache) GetConfiguration(ctx context.Context) (*CachedConfigurationData, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	c.mu.RLock()
 	if c.cache != nil && !c.cache.isExpired() {
 		cached := c.cache.configuration
@@ -176,15 +180,42 @@ func (c *DefaultConfigurationCache) Close() {
 }
 
 func (c *DefaultConfigurationCache) refreshConfiguration(ctx context.Context) (*CachedConfigurationData, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		c.mu.Lock()
+		if c.cache != nil && !c.cache.isExpired() {
+			configuration := c.cache.configuration
+			c.mu.Unlock()
+			return configuration, nil
+		}
+		if c.inflight != nil {
+			inflight := c.inflight
+			c.mu.Unlock()
+			select {
+			case <-inflight:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
 
-	// Double-check after acquiring write lock
-	if c.cache != nil && !c.cache.isExpired() {
-		return c.cache.configuration, nil
+		c.inflight = make(chan struct{})
+		c.mu.Unlock()
+		break
 	}
 
 	resp, err := c.configClient.FetchConfiguration(ctx)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer func() {
+		close(c.inflight)
+		c.inflight = nil
+	}()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
 		// If we have stale data, return it rather than failing
 		if c.cache != nil {
