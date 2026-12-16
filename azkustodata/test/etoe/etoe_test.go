@@ -77,6 +77,11 @@ func isASCII(s string) bool {
 
 func TestAuth(t *testing.T) {
 	t.Parallel()
+
+	if skipETOE || testing.Short() {
+		t.Skipf("end to end tests disabled: missing config.json file in etoe directory")
+	}
+
 	transporter := utils.Transporter{ // using custom transporter to make sure it closes
 		Http: &http.Client{
 			Transport: &http.Transport{
@@ -928,6 +933,10 @@ func getExpectedResult() (AllDataType, AllDataTypeKustoValues) {
 
 func TestError(t *testing.T) {
 	t.Parallel()
+
+	if skipETOE || testing.Short() {
+		t.Skipf("end to end tests disabled: missing config.json file in etoe directory")
+	}
 
 	client, err := azkustodata.New(testConfig.kcsb)
 	require.NoError(t, err)

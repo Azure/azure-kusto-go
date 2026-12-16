@@ -20,13 +20,12 @@ func TestCompressionProviders(t *testing.T) {
 
 	payload := []byte(strings.Repeat("gzip ingestion payload,12345\n", 1024))
 	tests := []struct {
-		name        string
-		useStandard []bool
-		newWriter   func(io.Writer) writer
+		name      string
+		provider  Provider
+		newWriter func(io.Writer) writer
 	}{
-		{"default", nil, func(w io.Writer) writer { return gzip.NewWriter(w) }},
-		{"standard library", []bool{true}, func(w io.Writer) writer { return gzip.NewWriter(w) }},
-		{"klauspost", []bool{false}, func(w io.Writer) writer { return klauspostgzip.NewWriter(w) }},
+		{"standard library", StandardLibrary, func(w io.Writer) writer { return gzip.NewWriter(w) }},
+		{"klauspost", Klauspost, func(w io.Writer) writer { return klauspostgzip.NewWriter(w) }},
 	}
 
 	for _, test := range tests {
@@ -40,7 +39,7 @@ func TestCompressionProviders(t *testing.T) {
 			require.NoError(t, zw.Flush())
 			require.NoError(t, zw.Close())
 
-			compressed, err := io.ReadAll(Compress(bytes.NewReader(payload), test.useStandard...))
+			compressed, err := io.ReadAll(Compress(bytes.NewReader(payload), test.provider))
 			require.NoError(t, err)
 			require.Equal(t, expected.Bytes(), compressed)
 
@@ -52,11 +51,6 @@ func TestCompressionProviders(t *testing.T) {
 			require.Equal(t, payload, got)
 		})
 	}
-}
-
-func TestCompressionSelectionRejectsMultipleArguments(t *testing.T) {
-	require.Panics(t, func() { New(true, false) })
-	require.Panics(t, func() { Compress(bytes.NewReader(nil), true, false) })
 }
 
 func randStringBytes(n int) string {
@@ -87,11 +81,11 @@ func TestStreamer(t *testing.T) {
 		panic(err)
 	}
 
-	streamer := New()
+	var streamer Streamer
 	streamer.Reset(r)
 
 	compressedBuf := bytes.Buffer{}
-	if _, err := io.Copy(&compressedBuf, streamer); err != nil {
+	if _, err := io.Copy(&compressedBuf, &streamer); err != nil {
 		t.Fatalf("TestStreamer: got err == %s, want err == nil", err)
 	}
 

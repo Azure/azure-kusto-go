@@ -29,28 +29,32 @@ type writer interface {
 	Reset(io.Writer)
 }
 
+// Provider identifies a gzip provider. Its zero value is StandardLibrary.
+type Provider uint8
+
+const (
+	StandardLibrary Provider = iota
+	Klauspost
+)
+
+// Valid reports whether the provider is supported.
+func (p Provider) Valid() bool {
+	return p == StandardLibrary || p == Klauspost
+}
+
 // Streamer implements an io.ReadCloser that converts data from a non-compressed stream to a compressed stream.
 type Streamer struct {
-	userInput                     io.ReadCloser
-	outputRead                    *io.PipeReader
-	outputWrite                   *io.PipeWriter
-	size                          int64
-	err                           atomic.Value // holds error
-	useStandardLibraryCompression bool
+	userInput   io.ReadCloser
+	outputRead  *io.PipeReader
+	outputWrite *io.PipeWriter
+	size        int64
+	err         atomic.Value // holds error
+	provider    Provider
 }
 
 // New creates a new streamer object. Use Reset() to initialize it.
-// With no argument or true, it uses standard-library gzip; false selects klauspost gzip.
-// At most one argument may be supplied.
-func New(useStandardLibraryCompression ...bool) *Streamer {
-	if len(useStandardLibraryCompression) > 1 {
-		panic("gzip.New: at most one compression selection is allowed")
-	}
-	s := &Streamer{useStandardLibraryCompression: true}
-	if len(useStandardLibraryCompression) == 1 {
-		s.useStandardLibraryCompression = useStandardLibraryCompression[0]
-	}
-	return s
+func New(provider Provider) *Streamer {
+	return &Streamer{provider: provider}
 }
 
 // Reset resets the streamer object to defaults and accepts the io.ReadCloser.
@@ -70,15 +74,14 @@ func (s *Streamer) InputSize() int64 {
 	return s.size
 }
 
-// Compress returns a gzip-compressed reader, using standard-library gzip by default.
-// Its optional compression selection has the same behavior as New.
-func Compress(payload io.Reader, useStandardLibraryCompression ...bool) io.Reader {
+// Compress returns a gzip-compressed reader using the selected provider.
+func Compress(payload io.Reader, provider Provider) io.Reader {
 	var closer io.ReadCloser
 	var ok bool
 	if closer, ok = payload.(io.ReadCloser); !ok {
 		closer = io.NopCloser(payload)
 	}
-	zw := New(useStandardLibraryCompression...)
+	zw := New(provider)
 	zw.Reset(closer)
 
 	return zw
@@ -87,7 +90,7 @@ func Compress(payload io.Reader, useStandardLibraryCompression ...bool) io.Reade
 // run copies the file into a buffer that we stream back via our Read() call.
 func (s *Streamer) run() {
 	pool := compressPool
-	if !s.useStandardLibraryCompression {
+	if s.provider == Klauspost {
 		pool = klauspostCompressPool
 	}
 	zw := pool.Get().(writer)

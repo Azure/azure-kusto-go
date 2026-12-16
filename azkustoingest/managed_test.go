@@ -56,9 +56,9 @@ func TestManagedAlternativeCompressionFallback(t *testing.T) {
 		{"compressed output exceeds limit", largePayload, 0},
 		{"streaming retries exhausted", compressionTestPayload(), retryCount + 1},
 	} {
-		expected, err := io.ReadAll(gzip.Compress(bytes.NewReader(scenario.payload), false))
+		expected, err := io.ReadAll(gzip.Compress(bytes.NewReader(scenario.payload), GzipKlauspost))
 		require.NoError(t, err)
-		standard, err := io.ReadAll(gzip.Compress(bytes.NewReader(scenario.payload), true))
+		standard, err := io.ReadAll(gzip.Compress(bytes.NewReader(scenario.payload), GzipStandardLibrary))
 		require.NoError(t, err)
 		require.False(t, bytes.Equal(standard, expected), "payload must distinguish the compression providers")
 		if scenario.expectedAttempts == 0 {
@@ -74,7 +74,7 @@ func TestManagedAlternativeCompressionFallback(t *testing.T) {
 					WithApplicationToken("app", "test-token"),
 					WithDefaultDatabase("db"), WithDefaultTable("table"),
 					WithHttpClient(&http.Client{Transport: transport}),
-					WithStandardLibraryCompression(false))
+					WithGzipProvider(GzipKlauspost))
 				require.NoError(t, err)
 				defer client.Close()
 
@@ -449,11 +449,10 @@ func TestManaged(t *testing.T) {
 			managed := Managed{
 				queued: ingestion,
 				streaming: &Streaming{
-					useStandardLibraryCompression: true,
-					db:                            "defaultDb",
-					table:                         "defaultTable",
-					client:                        mockClient,
-					streamConn:                    streamIngestor,
+					db:         "defaultDb",
+					table:      "defaultTable",
+					client:     mockClient,
+					streamConn: streamIngestor,
 				},
 			}
 
@@ -518,9 +517,9 @@ func initFile(t *testing.T, reader *bytes.Reader) ([]byte, []byte) {
 
 	require.NoError(t, err)
 
-	compressedBuffer := gzip.New()
+	var compressedBuffer gzip.Streamer
 	compressedBuffer.Reset(io.NopCloser(bytes.NewReader(data)))
-	compressedBytes, err := io.ReadAll(compressedBuffer)
+	compressedBytes, err := io.ReadAll(&compressedBuffer)
 	require.NoError(t, err)
 
 	seek, err := reader.Seek(0, io.SeekStart)

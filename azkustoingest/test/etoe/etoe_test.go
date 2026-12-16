@@ -1098,7 +1098,7 @@ func TestAlternativeCompression(t *testing.T) {
 				ingestor, err := test.newIngestor(
 					azkustoingest.WithDefaultDatabase(testConfig.Database),
 					azkustoingest.WithDefaultTable(table),
-					azkustoingest.WithStandardLibraryCompression(false),
+					azkustoingest.WithGzipProvider(azkustoingest.GzipKlauspost),
 				)
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, ingestor.Close()) })

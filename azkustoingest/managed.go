@@ -34,7 +34,10 @@ type Managed struct {
 
 // NewManaged is a constructor for Managed.
 func NewManaged(kcsb *azkustodata.ConnectionStringBuilder, options ...Option) (*Managed, error) {
-	o := getOptions(options)
+	o, err := getOptions(options)
+	if err != nil {
+		return nil, err
+	}
 
 	queuedKcsb := kcsb
 	if o.customIngestConnectionString != nil {
@@ -173,7 +176,7 @@ func (m *Managed) managedStreamImpl(ctx context.Context, payload io.ReadCloser, 
 	compress := queued.ShouldCompress(&props, ingestoptions.CTUnknown)
 	var compressed io.Reader = payload
 	if compress {
-		compressed = gzip.Compress(io.NopCloser(payload), m.streaming.useStandardLibraryCompression)
+		compressed = gzip.Compress(io.NopCloser(payload), m.streaming.gzipProvider)
 		props.Source.DontCompress = true
 	}
 

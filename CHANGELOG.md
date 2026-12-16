@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- `azkustoingest.WithStandardLibraryCompression(false)` opts queued, streaming, and managed ingestion clients into klauspost gzip compression (https://github.com/klauspost/compress). Standard-library gzip remains the default.
+- `azkustoingest.WithGzipProvider(azkustoingest.GzipKlauspost)` opts queued, streaming, and managed ingestion clients into klauspost gzip compression (https://github.com/klauspost/compress). Standard-library gzip remains the default.
 
 ### Fixed
 

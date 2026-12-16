@@ -1,23 +1,35 @@
 package azkustoingest
 
 import (
-	"github.com/Azure/azure-kusto-go/azkustodata"
+	"fmt"
 	"net"
 	"net/http"
 	"strings"
+
+	"github.com/Azure/azure-kusto-go/azkustodata"
+	"github.com/Azure/azure-kusto-go/azkustoingest/internal/gzip"
 )
 
 // Option is an optional argument to New().
 type Option func(s *Ingestion)
 
-// WithStandardLibraryCompression selects the gzip implementation for SDK-compressed uploads.
-// The default is true, which uses the standard library's compress/gzip.
-// Setting it to false uses github.com/klauspost/compress/gzip instead.
+// GzipProvider identifies a gzip provider for SDK-compressed uploads.
+type GzipProvider = gzip.Provider
+
+const (
+	// GzipStandardLibrary uses Go's standard-library gzip and is the default.
+	GzipStandardLibrary = gzip.StandardLibrary
+	// GzipKlauspost uses github.com/klauspost/compress/gzip.
+	GzipKlauspost = gzip.Klauspost
+)
+
+// WithGzipProvider selects the gzip provider for SDK-compressed uploads.
+// The default is GzipStandardLibrary.
 // This option applies to queued, streaming, and managed ingestion clients.
 // Existing options that disable compression and handling of precompressed input are unchanged.
-func WithStandardLibraryCompression(enabled bool) Option {
+func WithGzipProvider(provider GzipProvider) Option {
 	return func(s *Ingestion) {
-		s.useStandardLibraryCompression = enabled
+		s.gzipProvider = provider
 	}
 }
 
@@ -70,12 +82,15 @@ func WithHttpClient(client *http.Client) Option {
 	}
 }
 
-func getOptions(options []Option) *Ingestion {
-	s := &Ingestion{useStandardLibraryCompression: true}
+func getOptions(options []Option) (*Ingestion, error) {
+	s := &Ingestion{}
 	for _, o := range options {
 		o(s)
 	}
-	return s
+	if !s.gzipProvider.Valid() {
+		return nil, fmt.Errorf("unsupported gzip provider: %d", s.gzipProvider)
+	}
+	return s, nil
 }
 
 const domainPrefix = "://"

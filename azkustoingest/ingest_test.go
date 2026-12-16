@@ -125,9 +125,9 @@ func TestQueuedCompressionProviders(t *testing.T) {
 	t.Parallel()
 
 	payload := compressionTestPayload()
-	standard, err := io.ReadAll(gzip.Compress(bytes.NewReader(payload), true))
+	standard, err := io.ReadAll(gzip.Compress(bytes.NewReader(payload), GzipStandardLibrary))
 	require.NoError(t, err)
-	alternative, err := io.ReadAll(gzip.Compress(bytes.NewReader(payload), false))
+	alternative, err := io.ReadAll(gzip.Compress(bytes.NewReader(payload), GzipKlauspost))
 	require.NoError(t, err)
 	require.NotEqual(t, standard, alternative, "payload must distinguish the compression providers")
 
@@ -137,7 +137,7 @@ func TestQueuedCompressionProviders(t *testing.T) {
 		expected []byte
 	}{
 		{"default", nil, standard},
-		{"alternative", []Option{WithStandardLibraryCompression(false)}, alternative},
+		{"alternative", []Option{WithGzipProvider(GzipKlauspost)}, alternative},
 	} {
 		for _, fromFile := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/fromFile=%t", provider.name, fromFile), func(t *testing.T) {
@@ -170,6 +170,19 @@ func TestQueuedCompressionProviders(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestInvalidGzipProvider(t *testing.T) {
+	t.Parallel()
+
+	option := WithGzipProvider(GzipProvider(255))
+	kcsb := azkustodata.NewConnectionStringBuilder("https://compression.kusto.windows.net")
+	_, err := New(kcsb, option)
+	require.ErrorContains(t, err, "unsupported gzip provider: 255")
+	_, err = NewStreaming(kcsb, option)
+	require.ErrorContains(t, err, "unsupported gzip provider: 255")
+	_, err = NewManaged(kcsb, option)
+	require.ErrorContains(t, err, "unsupported gzip provider: 255")
 }
 
 func TestIngestion(t *testing.T) {

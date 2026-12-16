@@ -30,9 +30,9 @@ type Ingestion struct {
 
 	fs queued.Queued
 
-	bufferSize                    int
-	maxBuffers                    int
-	useStandardLibraryCompression bool
+	bufferSize   int
+	maxBuffers   int
+	gzipProvider GzipProvider
 
 	withoutEndpointCorrection    bool
 	customIngestConnectionString *azkustodata.ConnectionStringBuilder
@@ -43,7 +43,10 @@ type Ingestion struct {
 
 // New is a constructor for Ingestion.
 func New(kcsb *azkustodata.ConnectionStringBuilder, options ...Option) (*Ingestion, error) {
-	i := getOptions(options)
+	i, err := getOptions(options)
+	if err != nil {
+		return nil, err
+	}
 
 	if !i.withoutEndpointCorrection {
 		newKcsb := *kcsb
@@ -55,7 +58,6 @@ func New(kcsb *azkustodata.ConnectionStringBuilder, options ...Option) (*Ingesti
 	i.clientVersionForTracing = clientDetails.ClientVersionForTracing()
 
 	var client *azkustodata.Client
-	var err error
 
 	if i.httpClient != nil {
 		client, err = azkustodata.New(kcsb, azkustodata.WithHttpClient(i.httpClient))
@@ -82,7 +84,7 @@ func newFromClient(client QueryClient, i *Ingestion) (*Ingestion, error) {
 
 	fs, err := queued.New(i.db, i.table, mgr, client.HttpClient(), i.applicationForTracing, i.clientVersionForTracing,
 		queued.WithStaticBuffer(i.bufferSize, i.maxBuffers),
-		queued.WithStandardLibraryCompression(i.useStandardLibraryCompression))
+		queued.WithGzipProvider(i.gzipProvider))
 	if err != nil {
 		mgr.Close()
 		client.Close()

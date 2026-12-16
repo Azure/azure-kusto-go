@@ -73,13 +73,12 @@ func TestIngestionCompressionProviders(t *testing.T) {
 
 	payload := []byte(strings.Repeat("gzip ingestion payload,12345\n", 1024))
 	providers := []struct {
-		name        string
-		options     []Option
-		useStandard bool
+		name         string
+		options      []Option
+		gzipProvider GzipProvider
 	}{
-		{"default", nil, true},
-		{"standard library", []Option{WithStandardLibraryCompression(true)}, true},
-		{"alternative", []Option{WithStandardLibraryCompression(false)}, false},
+		{"default", nil, GzipStandardLibrary},
+		{"alternative", []Option{WithGzipProvider(GzipKlauspost)}, GzipKlauspost},
 	}
 	for _, provider := range providers {
 		for _, managed := range []bool{false, true} {
@@ -92,12 +91,14 @@ func TestIngestionCompressionProviders(t *testing.T) {
 					expected := payload
 					if !dontCompress {
 						var err error
-						expected, err = io.ReadAll(gzip.Compress(bytes.NewReader(payload), provider.useStandard))
+						expected, err = io.ReadAll(gzip.Compress(bytes.NewReader(payload), provider.gzipProvider))
 						require.NoError(t, err)
 					}
 
 					mock := mockClient{endpoint: "https://test.kusto.windows.net"}
-					streaming, err := newStreamingFromClient(mock, getOptions(options))
+					settings, err := getOptions(options)
+					require.NoError(t, err)
+					streaming, err := newStreamingFromClient(mock, settings)
 					require.NoError(t, err)
 					var calls int
 					streaming.streamConn = fakeStreamIngestor{
@@ -113,7 +114,9 @@ func TestIngestionCompressionProviders(t *testing.T) {
 
 					var client Ingestor = streaming
 					if managed {
-						ingestion, err := newFromClient(mock, getOptions(options))
+						settings, err := getOptions(options)
+						require.NoError(t, err)
+						ingestion, err := newFromClient(mock, settings)
 						require.NoError(t, err)
 						client = newManagedFromClients(ingestion, streaming)
 					}
@@ -160,9 +163,9 @@ func TestStreaming(t *testing.T) {
 
 	require.NoError(t, err)
 
-	compressedBuffer := gzip.New()
+	var compressedBuffer gzip.Streamer
 	compressedBuffer.Reset(io.NopCloser(bytes.NewReader(internalData)))
-	compressedBytes, err := io.ReadAll(compressedBuffer)
+	compressedBytes, err := io.ReadAll(&compressedBuffer)
 	require.NoError(t, err)
 
 	seek, err := reader.Seek(0, io.SeekStart)
@@ -274,11 +277,10 @@ func TestStreaming(t *testing.T) {
 			}
 
 			streaming := Streaming{
-				useStandardLibraryCompression: true,
-				db:                            "defaultDb",
-				table:                         "defaultTable",
-				client:                        mockClient,
-				streamConn:                    streamIngestor,
+				db:         "defaultDb",
+				table:      "defaultTable",
+				client:     mockClient,
+				streamConn: streamIngestor,
 			}
 
 			result, err := streaming.FromFile(ctx, filePath, test.options...)

@@ -200,11 +200,10 @@ func TestLocalToBlob(t *testing.T) {
 		fbs := &fakeBlobstore{shouldErr: test.uploadErr, out: &bytes.Buffer{}}
 
 		in := &Ingestion{
-			useStandardLibraryCompression: true,
-			db:                            "database",
-			table:                         "table",
-			uploadStream:                  fbs.uploadBlobStream,
-			uploadBlob:                    fbs.uploadBlobFile,
+			db:           "database",
+			table:        "table",
+			uploadStream: fbs.uploadBlobStream,
+			uploadBlob:   fbs.uploadBlobFile,
 		}
 
 		_, _, err := in.localToBlob(context.Background(), test.from, to, "test", &properties.All{})
@@ -245,13 +244,12 @@ func TestCompressionProviders(t *testing.T) {
 
 	payload := []byte(strings.Repeat("gzip ingestion payload,12345\n", 1024))
 	providers := []struct {
-		name        string
-		options     []Option
-		useStandard bool
+		name         string
+		options      []Option
+		gzipProvider internalgzip.Provider
 	}{
-		{"default", nil, true},
-		{"standard library", []Option{WithStandardLibraryCompression(true)}, true},
-		{"alternative", []Option{WithStandardLibraryCompression(false)}, false},
+		{"default", nil, internalgzip.StandardLibrary},
+		{"alternative", []Option{WithGzipProvider(internalgzip.Klauspost)}, internalgzip.Klauspost},
 	}
 	for _, provider := range providers {
 		for _, dontCompress := range []bool{false, true} {
@@ -261,7 +259,7 @@ func TestCompressionProviders(t *testing.T) {
 				expected := payload
 				if !dontCompress {
 					var err error
-					expected, err = io.ReadAll(internalgzip.Compress(bytes.NewReader(payload), provider.useStandard))
+					expected, err = io.ReadAll(internalgzip.Compress(bytes.NewReader(payload), provider.gzipProvider))
 					require.NoError(t, err)
 				}
 				mgr := newFakeResourceManager(
@@ -732,9 +730,8 @@ func TestReaderRetry(t *testing.T) {
 
 			finalOutput := new(bytes.Buffer)
 			i := &Ingestion{
-				useStandardLibraryCompression: true,
-				uploadStream:                  newRetryingBlobstore(finalOutput, tc.failCount).uploadBlobStream,
-				mgr:                           mgr,
+				uploadStream: newRetryingBlobstore(finalOutput, tc.failCount).uploadBlobStream,
+				mgr:          mgr,
 			}
 
 			var reader io.Reader = bytes.NewReader([]byte(content))

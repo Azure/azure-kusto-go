@@ -23,11 +23,11 @@ type streamIngestor interface {
 
 // Streaming provides data ingestion from external sources into Kusto.
 type Streaming struct {
-	db                            string
-	table                         string
-	client                        QueryClient
-	streamConn                    streamIngestor
-	useStandardLibraryCompression bool
+	db           string
+	table        string
+	client       QueryClient
+	streamConn   streamIngestor
+	gzipProvider GzipProvider
 }
 
 type blobUri struct {
@@ -38,7 +38,10 @@ type blobUri struct {
 // More information can be found here:
 // https://docs.microsoft.com/en-us/azure/kusto/management/create-ingestion-mapping-command
 func NewStreaming(kcsb *azkustodata.ConnectionStringBuilder, options ...Option) (*Streaming, error) {
-	o := getOptions(options)
+	o, err := getOptions(options)
+	if err != nil {
+		return nil, err
+	}
 
 	if !o.withoutEndpointCorrection {
 		newKcsb := *kcsb
@@ -47,7 +50,6 @@ func NewStreaming(kcsb *azkustodata.ConnectionStringBuilder, options ...Option) 
 	}
 
 	var client *azkustodata.Client
-	var err error
 
 	if o.httpClient != nil {
 		client, err = azkustodata.New(kcsb, azkustodata.WithHttpClient(o.httpClient))
@@ -70,11 +72,11 @@ func newStreamingFromClient(client QueryClient, o *Ingestion) (*Streaming, error
 	}
 
 	i := &Streaming{
-		db:                            o.db,
-		table:                         o.table,
-		client:                        client,
-		streamConn:                    streamConn,
-		useStandardLibraryCompression: o.useStandardLibraryCompression,
+		db:           o.db,
+		table:        o.table,
+		client:       client,
+		streamConn:   streamConn,
+		gzipProvider: o.gzipProvider,
 	}
 
 	return i, nil
@@ -152,7 +154,7 @@ func (i *Streaming) FromReader(ctx context.Context, reader io.Reader, options ..
 func (i *Streaming) streamImpl(ctx context.Context, payload io.Reader, props properties.All, isBlobUri bool) (*Result, error) {
 	compress := queued.ShouldCompress(&props, ingestoptions.CTUnknown)
 	if compress && !isBlobUri {
-		payload = gzip.Compress(payload, i.useStandardLibraryCompression)
+		payload = gzip.Compress(payload, i.gzipProvider)
 	}
 
 	if props.Ingestion.Additional.Format == DFUnknown {
