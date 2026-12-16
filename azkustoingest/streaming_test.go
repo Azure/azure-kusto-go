@@ -4,14 +4,15 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/Azure/azure-kusto-go/azkustodata"
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/Azure/azure-kusto-go/azkustodata"
 	"github.com/Azure/azure-kusto-go/azkustodata/errors"
 	"github.com/Azure/azure-kusto-go/azkustoingest/internal/gzip"
 	"github.com/Azure/azure-kusto-go/azkustoingest/internal/properties"
@@ -232,6 +233,35 @@ type failingTransport struct{ t *testing.T }
 func (f failingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	f.t.Errorf("unexpected request to %s", req.URL)
 	return nil, fmt.Errorf("unexpected request")
+}
+
+func TestIngestionRejectsMalformedDestinationEscapes(t *testing.T) {
+	kcsb := azkustodata.NewConnectionStringBuilder("https://streamescape.westus.kusto.windows.net").WithApplicationToken("app", "token")
+	opts := []Option{WithDefaultDatabase("db"), WithDefaultTable("t"), WithHttpClient(&http.Client{Transport: failingTransport{t: t}})}
+	streaming, err := NewStreaming(kcsb, opts...)
+	require.NoError(t, err)
+	defer streaming.Close()
+	managed, err := NewManaged(kcsb, opts...)
+	require.NoError(t, err)
+	defer managed.Close()
+
+	ctx := context.Background()
+	missingFile := filepath.Join(t.TempDir(), "missing.csv")
+	for name, client := range map[string]Ingestor{"streaming": streaming, "managed": managed} {
+		t.Run(name, func(t *testing.T) {
+			for _, opt := range []FileOption{Table("t%"), Database("db%2"), Table("t%2Z")} {
+				_, fileErr := client.FromFile(ctx, missingFile, opt)
+				_, readerErr := client.FromReader(ctx, strings.NewReader("a"), opt)
+				for _, err := range []error{fileErr, readerErr} {
+					require.ErrorContains(t, err, "invalid database or table name")
+					argErr, ok := errors.GetKustoError(err)
+					require.True(t, ok)
+					assert.Equal(t, errors.KClientArgs, argErr.Kind)
+					assert.False(t, errors.Retry(err))
+				}
+			}
+		})
+	}
 }
 
 // Not parallel, so goleak only sees goroutines started by this test.

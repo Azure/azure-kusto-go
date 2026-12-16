@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/Azure/azure-kusto-go/azkustoingest/ingestoptions"
 	"io"
+	"net/url"
 	"os"
 	"strings"
 
 	"github.com/Azure/azure-kusto-go/azkustodata"
 	"github.com/Azure/azure-kusto-go/azkustodata/errors"
+	"github.com/Azure/azure-kusto-go/azkustoingest/ingestoptions"
 	"github.com/Azure/azure-kusto-go/azkustoingest/internal/gzip"
 	"github.com/Azure/azure-kusto-go/azkustoingest/internal/properties"
 	"github.com/Azure/azure-kusto-go/azkustoingest/internal/queued"
@@ -238,12 +239,13 @@ func notStreamableError(props *properties.All) error {
 }
 
 // checkStreamingDestination reports whether the database and table can be addressed by the streaming ingestion URL
-// path. Empty names and names containing a path separator are never valid Kusto identifiers and are rejected. Names made only of dots
-// use valid identifier characters but cannot be a single URL path segment, so they are reported as not streamable.
+// path. Empty names, path separators, and malformed percent escapes are rejected. "." and ".." use valid identifier
+// characters but cannot be used as URL path segments, so they are reported as not streamable.
 func checkStreamingDestination(props *properties.All) (bool, error) {
 	streamable := true
 	for _, name := range []string{props.Ingestion.DatabaseName, props.Ingestion.TableName} {
-		if name == "" || strings.ContainsAny(name, "/\\") {
+		_, escapeErr := url.PathUnescape(name)
+		if name == "" || strings.ContainsAny(name, "/\\") || escapeErr != nil {
 			return false, errors.ES(errors.OpIngestStream, errors.KClientArgs, "invalid database or table name for streaming ingestion: %q", name).SetNoRetry()
 		}
 		if name == "." || name == ".." {
