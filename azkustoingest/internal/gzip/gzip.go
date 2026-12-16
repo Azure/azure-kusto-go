@@ -7,12 +7,39 @@ import (
 	"io"
 	"sync"
 	"sync/atomic"
+
+	klauspostgzip "github.com/klauspost/compress/gzip"
 )
 
 var compressPool = &sync.Pool{
 	New: func() interface{} {
 		return gzip.NewWriter(nil)
 	},
+}
+
+var klauspostCompressPool = &sync.Pool{
+	New: func() interface{} {
+		return klauspostgzip.NewWriter(nil)
+	},
+}
+
+type writer interface {
+	io.WriteCloser
+	Flush() error
+	Reset(io.Writer)
+}
+
+// Provider identifies a gzip provider. Its zero value is StandardLibrary.
+type Provider uint8
+
+const (
+	StandardLibrary Provider = iota
+	Klauspost
+)
+
+// Valid reports whether the provider is supported.
+func (p Provider) Valid() bool {
+	return p == StandardLibrary || p == Klauspost
 }
 
 // Streamer implements an io.ReadCloser that converts data from a non-compressed stream to a compressed stream.
@@ -22,11 +49,12 @@ type Streamer struct {
 	outputWrite *io.PipeWriter
 	size        int64
 	err         atomic.Value // holds error
+	provider    Provider
 }
 
 // New creates a new streamer object. Use Reset() to initialize it.
-func New() *Streamer {
-	return &Streamer{}
+func New(provider Provider) *Streamer {
+	return &Streamer{provider: provider}
 }
 
 // Reset resets the streamer object to defaults and accepts the io.ReadCloser.
@@ -46,13 +74,14 @@ func (s *Streamer) InputSize() int64 {
 	return s.size
 }
 
-func Compress(payload io.Reader) io.Reader {
+// Compress returns a gzip-compressed reader using the selected provider.
+func Compress(payload io.Reader, provider Provider) io.Reader {
 	var closer io.ReadCloser
 	var ok bool
 	if closer, ok = payload.(io.ReadCloser); !ok {
 		closer = io.NopCloser(payload)
 	}
-	zw := New()
+	zw := New(provider)
 	zw.Reset(closer)
 
 	return zw
@@ -60,11 +89,15 @@ func Compress(payload io.Reader) io.Reader {
 
 // run copies the file into a buffer that we stream back via our Read() call.
 func (s *Streamer) run() {
-	zw := compressPool.Get().(*gzip.Writer)
+	pool := compressPool
+	if s.provider == Klauspost {
+		pool = klauspostCompressPool
+	}
+	zw := pool.Get().(writer)
 	zw.Reset(s.outputWrite)
 
 	go func() {
-		defer compressPool.Put(zw)
+		defer pool.Put(zw)
 		defer s.outputWrite.Close()
 		defer zw.Close()
 		defer zw.Flush()

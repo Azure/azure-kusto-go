@@ -388,6 +388,24 @@ in, err := azkustoingest.New(kustoConnectionString, azkustoingest.WithoutEndpoin
 in, err := azkustoingest.NewManaged(kustoConnectionString, azkustoingest.WithCustomIngestConnectionString(azkustodata.NewConnectionStringBuilder("https://ingest-<cluster>").WithDefaultAzureCredential()))
 ```
 
+#### Compression
+
+SDK-compressed uploads use Go's standard-library `compress/gzip` by default.
+To opt in to `github.com/klauspost/compress/gzip`, pass `WithGzipProvider(GzipKlauspost)`
+when creating a queued, streaming, or managed ingestion client:
+
+```go
+in, err := azkustoingest.New(kustoConnectionString, azkustoingest.WithGzipProvider(azkustoingest.GzipKlauspost))
+```
+
+Omitting the option or selecting `GzipStandardLibrary` uses standard-library gzip.
+Both providers produce gzip data. This option selects the provider;
+it does not override options that disable compression or recompress inputs already
+recognized as compressed. The klauspost library remains an SDK module dependency.
+
+For a speed and compression-ratio comparison of the two implementations, and instructions for
+running it yourself, see [the gzip provider benchmark](azkustoingest/internal/gzip/BENCHMARK.md).
+
 #### Ingestion From a File
 
 Ingesting a local file requires simply passing the path to the file to be ingested:

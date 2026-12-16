@@ -65,8 +65,9 @@ type Ingestion struct {
 	uploadStream uploadStream
 	uploadBlob   uploadBlob
 
-	bufferSize int
-	maxBuffers int
+	bufferSize   int
+	maxBuffers   int
+	gzipProvider gzip.Provider
 
 	applicationForTracing   string
 	clientVersionForTracing string
@@ -80,6 +81,13 @@ func WithStaticBuffer(bufferSize int, maxBuffers int) Option {
 	return func(s *Ingestion) {
 		s.bufferSize = bufferSize
 		s.maxBuffers = maxBuffers
+	}
+}
+
+// WithGzipProvider selects the gzip provider for uploads.
+func WithGzipProvider(provider gzip.Provider) Option {
+	return func(s *Ingestion) {
+		s.gzipProvider = provider
 	}
 }
 
@@ -202,7 +210,7 @@ func (i *Ingestion) UploadReaderToBlob(ctx context.Context, reader io.Reader, pr
 	for attempts, containerUri := range containers {
 		currentReader := reader
 		if shouldCompress {
-			currentReader = gzip.Compress(currentReader)
+			currentReader = gzip.Compress(currentReader, i.gzipProvider)
 		}
 
 		if attempts >= StorageMaxRetryPolicy {
@@ -378,7 +386,7 @@ func (i *Ingestion) localToBlob(ctx context.Context, from string, client *azblob
 	}
 
 	if shouldCompress {
-		gstream := gzip.New()
+		gstream := gzip.New(i.gzipProvider)
 		gstream.Reset(file)
 
 		_, err = i.uploadStream(
