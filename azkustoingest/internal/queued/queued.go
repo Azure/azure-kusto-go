@@ -235,12 +235,21 @@ func (i *Ingestion) UploadReaderToBlob(ctx context.Context, reader io.Reader, pr
 			// Release the producer, which would otherwise stay blocked on the unread stream.
 			if gz, ok := currentReader.(*gzip.Streamer); ok {
 				_ = gz.Close()
+				if isSeekable {
+					// The source can't be rewound while the producer may still be reading it.
+					if waitErr := gz.Wait(ctx); waitErr != nil {
+						return "", 0, errors.E(errors.OpFileIngest, errors.KLocalFileSystem, fmt.Errorf("could not wait for the reader to be released: %w (upload error: %w)", waitErr, lastErr)).SetNoRetry()
+					}
+					if srcErr := gz.SourceErr(); srcErr != nil {
+						return "", 0, sourceReadError(srcErr, err)
+					}
+				}
 			}
 			i.mgr.ReportStorageResourceResult(containerUri.Account(), false)
 			if isSeekable {
 				_, err = seeker.Seek(0, io.SeekStart)
 				if err != nil {
-					return "", 0, errors.ES(errors.OpFileIngest, errors.KLocalFileSystem, "could not seek the reader to the start: %s", err)
+					return "", 0, errors.E(errors.OpFileIngest, errors.KLocalFileSystem, fmt.Errorf("could not seek the reader to the start: %w (upload error: %w)", err, lastErr))
 				}
 				continue
 			}
@@ -403,6 +412,12 @@ func (i *Ingestion) localToBlob(ctx context.Context, from string, client *azblob
 		)
 
 		if err != nil {
+			_ = gstream.Close()
+			if gstream.Wait(ctx) == nil {
+				if srcErr := gstream.SourceErr(); srcErr != nil {
+					return "", 0, sourceReadError(srcErr, err)
+				}
+			}
 			return "", 0, errors.E(errors.OpFileIngest, errors.KBlobstore, fmt.Errorf("problem uploading to IngestBlob Storage: %w", err))
 		}
 		return fullUrl(client, container, blobName), gstream.InputSize(), nil
@@ -423,10 +438,15 @@ func (i *Ingestion) localToBlob(ctx context.Context, from string, client *azblob
 	)
 
 	if err != nil {
-		return "", 0, errors.ES(errors.OpFileIngest, errors.KBlobstore, "problem uploading to IngestBlob Storage: %s", err)
+		return "", 0, errors.E(errors.OpFileIngest, errors.KBlobstore, fmt.Errorf("problem uploading to IngestBlob Storage: %w", err))
 	}
 
 	return fullUrl(client, container, blobName), stat.Size(), nil
+}
+
+// sourceReadError reports a failure of the data source. It is not a storage failure, so it is not retried.
+func sourceReadError(srcErr, uploadErr error) error {
+	return errors.E(errors.OpFileIngest, errors.KLocalFileSystem, fmt.Errorf("could not read the source: %w (upload error: %w)", srcErr, uploadErr)).SetNoRetry()
 }
 
 func GenBlobName(databaseName string, tableName string, time time.Time, guid string, fileName string, compressionFileExtension ingestoptions.CompressionType, shouldCompress bool, dataFormat string) string {
