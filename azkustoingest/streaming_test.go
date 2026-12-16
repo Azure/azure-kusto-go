@@ -255,9 +255,11 @@ func TestStreamingFromReaderInvalidTableStopsCompression(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid database or table name")
 
-	_, err = streaming.FromReader(context.Background(), strings.NewReader("a"), Table("a/b"))
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "invalid database or table name")
+	for _, opt := range []FileOption{Table("a/b"), Table(""), Database("")} {
+		_, err = streaming.FromReader(context.Background(), strings.NewReader("a"), opt)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid database or table name")
+	}
 }
 
 type recordingTransport struct {
@@ -284,9 +286,11 @@ func TestManagedFromReaderInvalidTableStopsBeforeReading(t *testing.T) {
 
 	pr, pw := io.Pipe()
 	t.Cleanup(func() { _ = pw.Close() }) // runs after goleak.VerifyNone, so it cannot hide a blocked reader
-	_, err = managed.FromReader(context.Background(), pr, Table("a/b"))
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "invalid database or table name")
+	for _, opt := range []FileOption{Table("a/b"), Table(""), Database("")} {
+		_, err = managed.FromReader(context.Background(), pr, opt)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid database or table name")
+	}
 	assert.Empty(t, rt.paths, "no request must be sent")
 }
 

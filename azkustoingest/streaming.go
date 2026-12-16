@@ -238,12 +238,12 @@ func notStreamableError(props *properties.All) error {
 }
 
 // checkStreamingDestination reports whether the database and table can be addressed by the streaming ingestion URL
-// path. Names containing a path separator are never valid Kusto identifiers and are rejected. Names made only of dots
+// path. Empty names and names containing a path separator are never valid Kusto identifiers and are rejected. Names made only of dots
 // use valid identifier characters but cannot be a single URL path segment, so they are reported as not streamable.
 func checkStreamingDestination(props *properties.All) (bool, error) {
 	streamable := true
 	for _, name := range []string{props.Ingestion.DatabaseName, props.Ingestion.TableName} {
-		if strings.ContainsAny(name, "/\\") {
+		if name == "" || strings.ContainsAny(name, "/\\") {
 			return false, errors.ES(errors.OpIngestStream, errors.KClientArgs, "invalid database or table name for streaming ingestion: %q", name).SetNoRetry()
 		}
 		if name == "." || name == ".." {

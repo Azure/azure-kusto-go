@@ -460,7 +460,7 @@ func TestStreamIngestRejectsInvalidPathSegments(t *testing.T) {
 	rt := &recordingTransport{}
 	client := newRecordingClient(t, "https://streampath.westus.kusto.windows.net", rt)
 
-	for _, names := range [][2]string{{"..", "t"}, {"db", ".."}, {".", "t"}, {"a/b", "t"}, {"db", `a\b`}} {
+	for _, names := range [][2]string{{"", "t"}, {"db", ""}, {"..", "t"}, {"db", ".."}, {".", "t"}, {"a/b", "t"}, {"db", `a\b`}} {
 		payload := &closeRecorder{Reader: strings.NewReader("a")}
 		err := client.conn.(*Conn).StreamIngest(context.Background(), names[0], names[1], payload, testStreamFormat{}, "", "", false)
 		require.Error(t, err, "%v", names)

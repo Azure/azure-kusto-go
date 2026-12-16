@@ -30,9 +30,11 @@ func TestFromFileInvalidTableDoesNotOpenSource(t *testing.T) {
 	defer managed.Close()
 
 	calls := map[string]func() error{
-		"Streaming a/b": func() error { _, err := streaming.FromFile(context.Background(), fifo, Table("a/b")); return err },
-		"Streaming ..":  func() error { _, err := streaming.FromFile(context.Background(), fifo, Table("..")); return err },
-		"Managed a/b":   func() error { _, err := managed.FromFile(context.Background(), fifo, Table("a/b")); return err },
+		"Streaming a/b":   func() error { _, err := streaming.FromFile(context.Background(), fifo, Table("a/b")); return err },
+		"Streaming ..":    func() error { _, err := streaming.FromFile(context.Background(), fifo, Table("..")); return err },
+		"Managed a/b":     func() error { _, err := managed.FromFile(context.Background(), fifo, Table("a/b")); return err },
+		"Streaming empty": func() error { _, err := streaming.FromFile(context.Background(), fifo, Table("")); return err },
+		"Managed empty":   func() error { _, err := managed.FromFile(context.Background(), fifo, Table("")); return err },
 	}
 	for name, call := range calls {
 		done := make(chan error, 1)

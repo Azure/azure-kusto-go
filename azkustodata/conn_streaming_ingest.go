@@ -89,5 +89,5 @@ func (c *Conn) StreamIngest(ctx context.Context, db, table string, payload io.Re
 
 // isValidStreamingPathSegment reports whether name can be used as a single segment of the streaming ingestion URL path.
 func isValidStreamingPathSegment(name string) bool {
-	return name != "." && name != ".." && !strings.ContainsAny(name, "/\\")
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\\")
 }
