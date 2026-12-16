@@ -127,8 +127,9 @@ func (t *Timespan) Unmarshal(i interface{}) error {
 	}
 
 	sum += d
-	// The sign was stripped above, so a negative sum means it overflowed.
-	if sum < 0 {
+	// The sign was stripped above, so a negative sum means it overflowed,
+	// except for math.MinInt64, whose magnitude wraps to itself.
+	if sum < 0 && !(negative && sum == math.MinInt64) {
 		return parseError(v, sp, fmt.Errorf("timespan does not fit in a time.Duration, was %s", v))
 	}
 
