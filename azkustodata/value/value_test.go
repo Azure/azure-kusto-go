@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"reflect"
 	"testing"
 	"time"
 
@@ -328,6 +329,89 @@ func TestLong(t *testing.T) {
 			assert.NoError(t, err)
 
 			assert.EqualValues(t, test.want, got)
+		})
+	}
+}
+
+type (
+	namedInt32  int32
+	namedString string
+)
+
+func TestIntConvert(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		desc string
+		val  *Int
+		dst  interface{}
+		err  bool
+		want interface{}
+	}{
+		{desc: "string is rejected", val: NewInt(42), dst: new(string), err: true},
+		{desc: "int8 overflow is rejected", val: NewInt(128), dst: new(int8), err: true},
+		{desc: "negative to uint is rejected", val: NewInt(-1), dst: new(uint), err: true},
+		{desc: "int8 minimum fits", val: NewInt(-128), dst: new(int8), want: int8(-128)},
+	}
+
+	for _, test := range tests {
+		test := test // capture
+		t.Run(test.desc, func(t *testing.T) {
+			t.Parallel()
+			dst := reflect.ValueOf(test.dst).Elem()
+			err := test.val.Convert(dst)
+
+			if test.err {
+				assert.Error(t, err)
+				return
+			}
+
+			assert.NoError(t, err)
+			assert.Equal(t, test.want, dst.Interface())
+		})
+	}
+}
+
+func TestLongConvert(t *testing.T) {
+	t.Parallel()
+
+	old := "old"
+
+	tests := []struct {
+		desc string
+		val  *Long
+		dst  interface{}
+		err  bool
+		want interface{}
+	}{
+		{desc: "string is rejected", val: NewLong(65), dst: new(string), err: true},
+		{desc: "named string is rejected", val: NewLong(65), dst: new(namedString), err: true},
+		{desc: "int32 overflow is rejected", val: NewLong(math.MaxInt32 + 1), dst: new(int32), err: true},
+		{desc: "int32 underflow is rejected", val: NewLong(math.MinInt32 - 1), dst: new(int32), err: true},
+		{desc: "named int32 overflow is rejected", val: NewLong(math.MaxInt32 + 1), dst: new(namedInt32), err: true},
+		{desc: "negative to uint64 is rejected", val: NewLong(-1), dst: new(uint64), err: true},
+		{desc: "uint32 overflow is rejected", val: NewLong(math.MaxUint32 + 1), dst: new(uint32), err: true},
+		{desc: "int32 minimum fits", val: NewLong(math.MinInt32), dst: new(int32), want: int32(math.MinInt32)},
+		{desc: "named int32 maximum fits", val: NewLong(math.MaxInt32), dst: new(namedInt32), want: namedInt32(math.MaxInt32)},
+		{desc: "int64 maximum fits in uint64", val: NewLong(math.MaxInt64), dst: new(uint64), want: uint64(math.MaxInt64)},
+		{desc: "interface receives int64", val: NewLong(65), dst: new(interface{}), want: int64(65)},
+		{desc: "null resets to the zero value", val: NewNullLong(), dst: &old, want: ""},
+	}
+
+	for _, test := range tests {
+		test := test // capture
+		t.Run(test.desc, func(t *testing.T) {
+			t.Parallel()
+			dst := reflect.ValueOf(test.dst).Elem()
+			err := test.val.Convert(dst)
+
+			if test.err {
+				assert.Error(t, err)
+				return
+			}
+
+			assert.NoError(t, err)
+			assert.Equal(t, test.want, dst.Interface())
 		})
 	}
 }
