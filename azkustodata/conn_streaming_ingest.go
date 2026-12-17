@@ -81,7 +81,7 @@ func (c *Conn) StreamIngest(ctx context.Context, db, table string, payload io.Re
 		if e, ok := err.(*errors.Error); ok && e.Kind == errors.KClientArgs {
 			return e
 		}
-		return errors.ES(errors.OpIngestStream, errors.KHTTPError, "streaming ingestion failed: endpoint(%s): %s", streamUrl.String(), err)
+		return errors.E(errors.OpIngestStream, errors.KHTTPError, fmt.Errorf("streaming ingestion failed: endpoint(%s): %w", streamUrl.String(), err))
 	}
 
 	return nil

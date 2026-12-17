@@ -188,7 +188,11 @@ func (m *Managed) managedStreamImpl(ctx context.Context, payload io.ReadCloser, 
 	compress := queued.ShouldCompress(&props, ingestoptions.CTUnknown)
 	var compressed io.Reader = payload
 	if compress {
-		compressed = gzip.Compress(io.NopCloser(payload))
+		gz := gzip.New()
+		gz.Reset(io.NopCloser(payload))
+		// An upload that fails early leaves the producer blocked on the unread stream.
+		defer gz.Close()
+		compressed = gz
 		props.Source.DontCompress = true
 	}
 

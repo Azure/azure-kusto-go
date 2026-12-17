@@ -4,9 +4,9 @@ package gzip
 
 import (
 	"compress/gzip"
+	"context"
 	"io"
 	"sync"
-	"sync/atomic"
 )
 
 var compressPool = &sync.Pool{
@@ -20,8 +20,23 @@ type Streamer struct {
 	userInput   io.ReadCloser
 	outputRead  *io.PipeReader
 	outputWrite *io.PipeWriter
-	size        int64
-	err         atomic.Value // holds error
+	size        *int64
+	done        chan struct{}
+	sourceErr   *error
+}
+
+// sourceReader records a failure of the source, to tell it apart from a failure of the consumer.
+type sourceReader struct {
+	io.Reader
+	err *error
+}
+
+func (r sourceReader) Read(b []byte) (int, error) {
+	n, err := r.Reader.Read(b)
+	if err != nil && err != io.EOF {
+		*r.err = err
+	}
+	return n, err
 }
 
 // New creates a new streamer object. Use Reset() to initialize it.
@@ -34,16 +49,36 @@ func New() *Streamer {
 func (s *Streamer) Reset(reader io.ReadCloser) {
 	s.userInput = reader
 	s.outputRead, s.outputWrite = io.Pipe()
-	s.size = 0
-	s.err = atomic.Value{}
+	s.size = new(int64)
+	s.done = make(chan struct{})
+	s.sourceErr = new(error)
 
 	s.run()
+}
+
+// Wait blocks until the producer has stopped using the source, or ctx is done. Call it after Close()
+// and before rewinding or reusing the source.
+func (s *Streamer) Wait(ctx context.Context) error {
+	select {
+	case <-s.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// SourceErr returns the error the source failed with, if any. It is only valid after Wait() has returned nil.
+func (s *Streamer) SourceErr() error {
+	return *s.sourceErr
 }
 
 // InputSize returns the amount of data that the Streamer streamed. This will only be accurate for
 // the full stream after Read() has returned io.EOF and not before.
 func (s *Streamer) InputSize() int64 {
-	return s.size
+	if s.size == nil {
+		return 0
+	}
+	return *s.size
 }
 
 func Compress(payload io.Reader) io.Reader {
@@ -60,21 +95,27 @@ func Compress(payload io.Reader) io.Reader {
 
 // run copies the file into a buffer that we stream back via our Read() call.
 func (s *Streamer) run() {
+	// The producer may outlive Close() while blocked on the source, so it must only use the
+	// state of its own stream and never the fields that a later Reset() replaces.
+	input, output, size, done := io.Reader(sourceReader{s.userInput, s.sourceErr}), s.outputWrite, s.size, s.done
+
 	zw := compressPool.Get().(*gzip.Writer)
-	zw.Reset(s.outputWrite)
+	zw.Reset(output)
 
 	go func() {
+		defer close(done)
 		defer compressPool.Put(zw)
-		defer s.outputWrite.Close()
-		defer zw.Close()
-		defer zw.Flush()
 
-		amount, err := io.Copy(zw, s.userInput)
-		s.size = int64(amount)
+		amount, err := io.Copy(zw, input)
+		*size = amount
 
-		if err != nil {
-			s.err.Store(err)
+		if err == nil {
+			err = zw.Close()
 		}
+
+		// A nil error ends the stream with io.EOF. On failure the gzip trailer is not written and
+		// the consumer receives the error, so partial data is never taken as complete.
+		_ = output.CloseWithError(err)
 	}()
 }
 
