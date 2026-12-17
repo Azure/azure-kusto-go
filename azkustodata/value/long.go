@@ -54,13 +54,6 @@ func (l *Long) Convert(v reflect.Value) error {
 		return nil
 	}
 
-	if v.Type().Kind() == reflect.Int || v.Type().Kind() == reflect.Int32 {
-		if l.value != nil {
-			v.SetInt(*l.value)
-		}
-		return nil
-	}
-
 	return convertError(l, v)
 }
 
