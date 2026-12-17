@@ -3,6 +3,7 @@ package value
 import (
 	"fmt"
 	"github.com/Azure/azure-kusto-go/azkustodata/types"
+	"math"
 	"reflect"
 	"strconv"
 	"strings"
@@ -126,6 +127,11 @@ func (t *Timespan) Unmarshal(i interface{}) error {
 	}
 
 	sum += d
+	// The sign was stripped above, so a negative sum means it overflowed,
+	// except for math.MinInt64, whose magnitude wraps to itself.
+	if sum < 0 && !(negative && sum == math.MinInt64) {
+		return parseError(v, sp, fmt.Errorf("timespan does not fit in a time.Duration, was %s", v))
+	}
 
 	if negative {
 		sum = sum * time.Duration(-1)
@@ -148,6 +154,9 @@ func (t *Timespan) unmarshalDaysHours(s string) (time.Duration, error) {
 		days, err := strconv.Atoi(sp[0])
 		if err != nil {
 			return 0, fmt.Errorf("timespan's hours/day field was incorrect, was %s", s)
+		}
+		if int64(days) > math.MaxInt64/int64(day) {
+			return 0, fmt.Errorf("timespan's days field does not fit in a time.Duration, was %s", s)
 		}
 		hours, err := strconv.Atoi(sp[1])
 		if err != nil {
