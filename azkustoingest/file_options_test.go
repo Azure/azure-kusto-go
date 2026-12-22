@@ -27,7 +27,7 @@ func TestOptions(t *testing.T) {
 	queuedClient, err := newFromClient(client, &Ingestion{})
 	require.NoError(t, err)
 
-	streamingClient, err := newStreamingFromClient(client, &Ingestion{})
+	streamingClient, err := newStreamingFromClient(client, &Ingestion{db: "db", table: "table"})
 	require.NoError(t, err)
 
 	managedClient := newManagedFromClients(queuedClient, streamingClient)
