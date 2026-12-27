@@ -45,6 +45,9 @@ func TestFormatDiscovery(t *testing.T) {
 		{".txt", properties.TXT},
 		{".whatever", properties.DFUnknown},
 		{".w3clogfile", properties.W3CLogFile},
+		{"https://account.blob.core.windows.net/container/file.json?sp=r&sig=abc", properties.JSON},
+		{"https://account.blob.core.windows.net/container/file.json;managed_identity=system", properties.JSON},
+		{"https://account.blob.core.windows.net/container/file.json.gz;storage/key==", properties.JSON},
 	}
 
 	for _, test := range tests {
@@ -67,6 +70,9 @@ func TestCompressionDiscovery(t *testing.T) {
 	}{
 		{"https://somehost.somedomain.com:8080/v1/somestuff/file.gz", ingestoptions.GZIP},
 		{"https://somehost.somedomain.com:8080/v1/somestuff/file.zip", ingestoptions.ZIP},
+		{"https://account.blob.core.windows.net/container/file.csv.gz?sp=r&sig=a%2Fb/c.zip", ingestoptions.GZIP},
+		{"https://account.blob.core.windows.net/container/file.csv.gz;storagekey==", ingestoptions.GZIP},
+		{"https://account.blob.core.windows.net/container/file.csv?sp=r&sig=abc", ingestoptions.CTNone},
 		{"/path/to/a/file.gz", ingestoptions.GZIP},
 		{"/path/to/a/file.zip", ingestoptions.ZIP},
 		{"/path/to/a/file", ingestoptions.CTNone},

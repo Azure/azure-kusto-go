@@ -183,7 +183,8 @@ func DataFormatDiscovery(fName string) DataFormat {
 
 	u, err := url.Parse(fName)
 	if err == nil && u.Scheme != "" {
-		name = u.Path
+		// A blob URI may carry credentials after the name, e.g. ";managed_identity=system" or a storage key.
+		name, _, _ = strings.Cut(u.Path, ";")
 	}
 
 	ext := strings.ToLower(filepath.Ext(strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(name), ".zip"), ".gz")))
