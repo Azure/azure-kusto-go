@@ -180,7 +180,11 @@ func (trusted *TrustedEndpoints) ValidateTrustedEndpoint(endpoint string, loginE
 func (trusted *TrustedEndpoints) ValidateTrustedEndpointLazy(endpoint string, loginEndpoint func() (string, error)) error {
 	u, err := url.Parse(endpoint)
 	if err != nil {
-		return err
+		// url.Error repeats the raw endpoint, which may contain credentials.
+		if urlErr, ok := err.(*url.Error); ok {
+			err = urlErr.Err
+		}
+		return errors.ES(errors.OpUnknown, errors.KClientArgs, "could not parse the endpoint: %s", err).SetNoRetry()
 	}
 
 	// HTTP clients disagree on authorities with user info, so the validated host might not be the one contacted.

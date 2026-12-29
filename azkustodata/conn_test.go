@@ -587,18 +587,27 @@ func TestStreamIngestClosesPayloadWhenEndpointRejected(t *testing.T) {
 	assert.True(t, payload.closed.Load(), "payload must be closed so a streaming compressor is not blocked")
 }
 
-type blockingTransport struct{}
+type blockingTransport struct{ started chan struct{} }
 
-func (blockingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+func (b blockingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if b.started != nil {
+		select {
+		case b.started <- struct{}{}:
+		default:
+		}
+	}
 	<-req.Context().Done()
 	return nil, req.Context().Err()
 }
 
 func TestEndpointValidationHonorsContext(t *testing.T) {
 	t.Parallel()
-	forgetMetadata(t, "https://blocking-meta.example.com")
-	kcsb := NewConnectionStringBuilder("https://blocking-meta.example.com").WithApplicationToken("app", "secret-token")
-	client, err := New(kcsb, WithHttpClient(&http.Client{Transport: blockingTransport{}}))
+	// A well-known Kusto host, so validation has to fetch the auth metadata, which blocks until the context ends.
+	const endpoint = "https://blocking-meta.westus.kusto.windows.net"
+	forgetMetadata(t, endpoint)
+	started := make(chan struct{}, 1)
+	kcsb := NewConnectionStringBuilder(endpoint).WithApplicationToken("app", "secret-token")
+	client, err := New(kcsb, WithHttpClient(&http.Client{Transport: blockingTransport{started: started}}))
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
@@ -611,8 +620,15 @@ func TestEndpointValidationHonorsContext(t *testing.T) {
 	select {
 	case err := <-done:
 		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to retrieve auth metadata")
+		assert.Contains(t, err.Error(), context.DeadlineExceeded.Error())
 	case <-time.After(5 * time.Second):
 		t.Fatal("endpoint validation did not stop when the context was cancelled")
+	}
+	select {
+	case <-started:
+	default:
+		t.Fatal("the auth metadata request was never sent")
 	}
 }
 

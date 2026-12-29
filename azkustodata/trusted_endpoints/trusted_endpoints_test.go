@@ -29,6 +29,20 @@ func TestTrustedEndpoints_RejectsUserInfo(t *testing.T) {
 		require.Contains(t, err.Error(), "must not contain user info", endpoint)
 		require.NotContains(t, err.Error(), "secret", endpoint)
 	}
+
+	// A malformed URI fails parsing before the user info check; the parse error must not repeat it.
+	for _, endpoint := range []string{
+		"https://user:secret@mycluster.westus.kusto.windows.net:bad",
+		"https://user:secret@mycluster.westus.kusto.windows.net/%zz",
+	} {
+		err := validateEndpoint(endpoint, defaultPublicLoginUrl)
+		require.ErrorContains(t, err, "could not parse the endpoint", endpoint)
+		require.NotContains(t, err.Error(), "secret", endpoint)
+
+		err = Instance.ValidateTrustedEndpointLazy(endpoint, func() (string, error) { return defaultPublicLoginUrl, nil })
+		require.ErrorContains(t, err, "could not parse the endpoint", endpoint)
+		require.NotContains(t, err.Error(), "secret", endpoint)
+	}
 }
 
 func TestTrustedEndpoints_LoginEndpointResolvedOnlyForWellKnownHosts(t *testing.T) {
