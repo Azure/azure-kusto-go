@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Ingestion with gzip compression now returns the error from the source reader, instead of ending the compressed stream normally and accepting partial data.
+- Failed queued and streaming ingestion uploads now wrap the underlying error (including a source reader error) instead of returning only a message. A source read error in a stream or compressed file upload is returned without retrying on another container, a source error that wraps `io.EOF` is no longer taken as the end of the data, a seekable source is not rewound until the previous gzip producer has stopped reading it (the upload is not retried if that takes more than 10 seconds) and is no longer rewound after the last attempt, and failed uploads (including managed ingestion) no longer leave gzip producer goroutines blocked. For streaming ingestion the wrapping is in `azkustodata`: release it before bumping it in `azkustoingest`.
+
 ## [1.3.0] - 2026-12-29
 
 ### Added

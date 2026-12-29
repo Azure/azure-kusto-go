@@ -4,9 +4,9 @@ package gzip
 
 import (
 	"compress/gzip"
+	"context"
 	"io"
 	"sync"
-	"sync/atomic"
 
 	klauspostgzip "github.com/klauspost/compress/gzip"
 )
@@ -47,8 +47,8 @@ type Streamer struct {
 	userInput   io.ReadCloser
 	outputRead  *io.PipeReader
 	outputWrite *io.PipeWriter
-	size        int64
-	err         atomic.Value // holds error
+	size        *int64
+	done        chan struct{}
 	provider    Provider
 }
 
@@ -62,16 +62,30 @@ func New(provider Provider) *Streamer {
 func (s *Streamer) Reset(reader io.ReadCloser) {
 	s.userInput = reader
 	s.outputRead, s.outputWrite = io.Pipe()
-	s.size = 0
-	s.err = atomic.Value{}
+	s.size = new(int64)
+	s.done = make(chan struct{})
 
 	s.run()
+}
+
+// Wait blocks until the producer has stopped using the source, or ctx is done. Call it after Close()
+// and before rewinding or reusing the source.
+func (s *Streamer) Wait(ctx context.Context) error {
+	select {
+	case <-s.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // InputSize returns the amount of data that the Streamer streamed. This will only be accurate for
 // the full stream after Read() has returned io.EOF and not before.
 func (s *Streamer) InputSize() int64 {
-	return s.size
+	if s.size == nil {
+		return 0
+	}
+	return *s.size
 }
 
 // Compress returns a gzip-compressed reader using the selected provider.
@@ -89,25 +103,34 @@ func Compress(payload io.Reader, provider Provider) io.Reader {
 
 // run copies the file into a buffer that we stream back via our Read() call.
 func (s *Streamer) run() {
+	// The producer may outlive Close() while blocked on the source, so it must only use the
+	// state of its own stream and never the fields that a later Reset() replaces.
+	input, output, size, done := s.userInput, s.outputWrite, s.size, s.done
+
 	pool := compressPool
 	if s.provider == Klauspost {
 		pool = klauspostCompressPool
 	}
 	zw := pool.Get().(writer)
-	zw.Reset(s.outputWrite)
+	zw.Reset(output)
 
 	go func() {
+		defer close(done)
 		defer pool.Put(zw)
-		defer s.outputWrite.Close()
-		defer zw.Close()
-		defer zw.Flush()
 
-		amount, err := io.Copy(zw, s.userInput)
-		s.size = int64(amount)
+		amount, err := io.Copy(zw, input)
+		*size = amount
 
-		if err != nil {
-			s.err.Store(err)
+		if err == nil {
+			err = zw.Flush()
 		}
+		if err == nil {
+			err = zw.Close()
+		}
+
+		// A nil error ends the stream with io.EOF. On failure the gzip trailer is not written and
+		// the consumer receives the error, so partial data is never taken as complete.
+		_ = output.CloseWithError(err)
 	}()
 }
 
