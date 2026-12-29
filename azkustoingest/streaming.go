@@ -25,10 +25,11 @@ type streamIngestor interface {
 
 // Streaming provides data ingestion from external sources into Kusto.
 type Streaming struct {
-	db         string
-	table      string
-	client     QueryClient
-	streamConn streamIngestor
+	db           string
+	table        string
+	client       QueryClient
+	streamConn   streamIngestor
+	gzipProvider GzipProvider
 }
 
 type blobUri struct {
@@ -39,7 +40,10 @@ type blobUri struct {
 // More information can be found here:
 // https://docs.microsoft.com/en-us/azure/kusto/management/create-ingestion-mapping-command
 func NewStreaming(kcsb *azkustodata.ConnectionStringBuilder, options ...Option) (*Streaming, error) {
-	o := getOptions(options)
+	o, err := getOptions(options)
+	if err != nil {
+		return nil, err
+	}
 
 	if !o.withoutEndpointCorrection {
 		newKcsb := *kcsb
@@ -48,7 +52,6 @@ func NewStreaming(kcsb *azkustodata.ConnectionStringBuilder, options ...Option) 
 	}
 
 	var client *azkustodata.Client
-	var err error
 
 	if o.httpClient != nil {
 		client, err = azkustodata.New(kcsb, azkustodata.WithHttpClient(o.httpClient))
@@ -71,10 +74,11 @@ func newStreamingFromClient(client QueryClient, o *Ingestion) (*Streaming, error
 	}
 
 	i := &Streaming{
-		db:         o.db,
-		table:      o.table,
-		client:     client,
-		streamConn: streamConn,
+		db:           o.db,
+		table:        o.table,
+		client:       client,
+		streamConn:   streamConn,
+		gzipProvider: o.gzipProvider,
 	}
 
 	return i, nil
@@ -91,11 +95,11 @@ func (i *Streaming) FromFile(ctx context.Context, fPath string, options ...FileO
 	}
 
 	if !local {
-		return streamImpl(i.streamConn, ctx, generateBlobUriPayloadReader(fPath), props, true)
+		return i.streamImpl(ctx, generateBlobUriPayloadReader(fPath), props, true)
 	}
 
 	defer file.Close()
-	return streamImpl(i.streamConn, ctx, file, props, false)
+	return i.streamImpl(ctx, file, props, false)
 }
 
 // Returns the opened file, err, boolean indicator if its a local file
@@ -161,10 +165,10 @@ func (i *Streaming) FromReader(ctx context.Context, reader io.Reader, options ..
 		}
 	}
 
-	return streamImpl(i.streamConn, ctx, reader, props, false)
+	return i.streamImpl(ctx, reader, props, false)
 }
 
-func streamImpl(c streamIngestor, ctx context.Context, payload io.Reader, props properties.All, isBlobUri bool) (*Result, error) {
+func (i *Streaming) streamImpl(ctx context.Context, payload io.Reader, props properties.All, isBlobUri bool) (*Result, error) {
 	// Checked before compression starts, so a rejected request does not leave a goroutine reading the payload.
 	streamable, err := checkStreamingDestination(&props)
 	if err != nil {
@@ -176,14 +180,14 @@ func streamImpl(c streamIngestor, ctx context.Context, payload io.Reader, props 
 
 	compress := queued.ShouldCompress(&props, ingestoptions.CTUnknown)
 	if compress && !isBlobUri {
-		payload = gzip.Compress(payload)
+		payload = gzip.Compress(payload, i.gzipProvider)
 	}
 
 	if props.Ingestion.Additional.Format == DFUnknown {
 		props.Ingestion.Additional.Format = CSV
 	}
 
-	err = c.StreamIngest(ctx, props.Ingestion.DatabaseName, props.Ingestion.TableName, payload, props.Ingestion.Additional.Format,
+	err = i.streamConn.StreamIngest(ctx, props.Ingestion.DatabaseName, props.Ingestion.TableName, payload, props.Ingestion.Additional.Format,
 		props.Ingestion.Additional.IngestionMappingRef,
 		props.Streaming.ClientRequestId,
 		isBlobUri)
