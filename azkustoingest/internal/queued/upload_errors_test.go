@@ -24,6 +24,29 @@ type failingSource struct{ err error }
 func (f failingSource) Read(p []byte) (int, error)     { return copy(p, "a,b,c\n"), f.err }
 func (f failingSource) Seek(int64, int) (int64, error) { return 0, nil }
 
+// countedSource counts how many times the source is rewound.
+type countedSource struct {
+	failingSource
+	rewinds int
+}
+
+func (c *countedSource) Seek(_ int64, whence int) (int64, error) {
+	if whence == io.SeekStart {
+		c.rewinds++
+	}
+	return 0, nil
+}
+
+// reportingManager records the results reported for the storage containers.
+type reportingManager struct {
+	*fakeResourceManager
+	results []bool
+}
+
+func (m *reportingManager) ReportStorageResourceResult(_ string, success bool) {
+	m.results = append(m.results, success)
+}
+
 // Inside a synctest bubble a producer left blocked on its pipe fails the test.
 func TestUploadErrorsKeepCauseAndReleaseProducers(t *testing.T) {
 	t.Parallel()
@@ -70,12 +93,16 @@ func TestUploadErrorsKeepCauseAndReleaseProducers(t *testing.T) {
 			t.Run(name+" from reader "+string(rune('0'+count)), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					attempts := 0
-					_, _, err := newIngestion(&attempts).UploadReaderToBlob(t.Context(), failingSource{tc.sourceErr}, props)
+					src := &countedSource{failingSource: failingSource{tc.sourceErr}}
+					_, _, err := newIngestion(&attempts).UploadReaderToBlob(t.Context(), src, props)
 					if !errors.Is(err, tc.want) {
 						t.Fatalf("got err == %v, want it to wrap %v", err, tc.want)
 					}
 					if attempts != tc.attempts {
 						t.Fatalf("got %d upload attempts, want %d", attempts, tc.attempts)
+					}
+					if src.rewinds != tc.attempts-1 {
+						t.Fatalf("got %d rewinds, want one before each retry (%d)", src.rewinds, tc.attempts-1)
 					}
 				})
 			})
@@ -174,30 +201,42 @@ func TestUploadReaderToBlobWaitsForProducerBeforeRewind(t *testing.T) {
 func TestSourceErrorsAreNotRetried(t *testing.T) {
 	t.Parallel()
 
-	synctest.Test(t, func(t *testing.T) {
-		errSource := errors.New("source read failed")
-		calls := 0
-		ing := &Ingestion{
-			mgr: newFakeResourceManager([]string{
-				"https://account.blob.core.windows.net/container",
-				"https://account.blob.core.windows.net/container2",
-				"https://account.blob.core.windows.net/container3",
-			}, []string{"https://account.queue.core.windows.net/queue"}, nil),
-			uploadStream: func(_ context.Context, r io.Reader, _ *azblob.Client, _ string, _ string, _ *azblob.UploadStreamOptions) (azblob.UploadStreamResponse, error) {
-				calls++
-				_, err := io.Copy(io.Discard, r)
-				return azblob.UploadStreamResponse{}, err
-			},
-		}
+	for name, dontCompress := range map[string]bool{"compressed": false, "uncompressed": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				errSource := errors.New("source read failed")
+				calls := 0
+				mgr := &reportingManager{fakeResourceManager: newFakeResourceManager([]string{
+					"https://account.blob.core.windows.net/container",
+					"https://account.blob.core.windows.net/container2",
+					"https://account.blob.core.windows.net/container3",
+				}, []string{"https://account.queue.core.windows.net/queue"}, nil)}
+				ing := &Ingestion{
+					mgr: mgr,
+					uploadStream: func(_ context.Context, r io.Reader, _ *azblob.Client, _ string, _ string, _ *azblob.UploadStreamOptions) (azblob.UploadStreamResponse, error) {
+						calls++
+						_, err := io.Copy(io.Discard, r)
+						return azblob.UploadStreamResponse{}, err
+					},
+				}
+				props := properties.All{
+					Ingestion: properties.Ingestion{Additional: properties.Additional{Format: properties.CSV}},
+					Source:    properties.SourceOptions{DontCompress: dontCompress},
+				}
 
-		_, _, err := ing.UploadReaderToBlob(t.Context(), failingSource{errSource}, properties.All{Ingestion: properties.Ingestion{Additional: properties.Additional{Format: properties.CSV}}})
-		if !errors.Is(err, errSource) {
-			t.Fatalf("got err == %v, want it to wrap %v", err, errSource)
-		}
-		if calls != 1 {
-			t.Fatalf("got %d upload attempts, want 1", calls)
-		}
-	})
+				_, _, err := ing.UploadReaderToBlob(t.Context(), failingSource{errSource}, props)
+				if !errors.Is(err, errSource) {
+					t.Fatalf("got err == %v, want it to wrap %v", err, errSource)
+				}
+				if calls != 1 {
+					t.Fatalf("got %d upload attempts, want 1", calls)
+				}
+				if len(mgr.results) != 0 {
+					t.Fatalf("got container results %v, want none for a source error", mgr.results)
+				}
+			})
+		})
+	}
 }
 
 // okTransport accepts every storage request.
@@ -226,12 +265,17 @@ func TestSourceErrorWrappingEOFIsNotTakenAsComplete(t *testing.T) {
 		"uncompressed not seekable": {struct{ io.Reader }{failingSource{errSource}}, true},
 	} {
 		t.Run(name, func(t *testing.T) {
+			attempts := 0
 			ing := &Ingestion{
 				http:       &http.Client{Transport: okTransport{}},
 				bufferSize: BlockSize,
 				maxBuffers: 1,
-				mgr:        newFakeResourceManager([]string{"https://account.blob.core.windows.net/container"}, []string{"https://account.queue.core.windows.net/queue"}, nil),
+				mgr: newFakeResourceManager([]string{
+					"https://account.blob.core.windows.net/container",
+					"https://account.blob.core.windows.net/container2",
+				}, []string{"https://account.queue.core.windows.net/queue"}, nil),
 				uploadStream: func(ctx context.Context, r io.Reader, client *azblob.Client, container, blob string, o *azblob.UploadStreamOptions) (azblob.UploadStreamResponse, error) {
+					attempts++
 					return client.UploadStream(ctx, container, blob, r, o)
 				},
 			}
@@ -242,6 +286,9 @@ func TestSourceErrorWrappingEOFIsNotTakenAsComplete(t *testing.T) {
 
 			if _, _, err := ing.UploadReaderToBlob(t.Context(), tc.source, props); !errors.Is(err, errSource) {
 				t.Fatalf("got err == %v, want it to wrap %v", err, errSource)
+			}
+			if attempts != 1 {
+				t.Fatalf("got %d upload attempts, want 1", attempts)
 			}
 		})
 	}
@@ -256,13 +303,20 @@ func TestBlockedSourceDoesNotHangFailedUpload(t *testing.T) {
 	t.Parallel()
 
 	errUpload := errors.New("upload failed")
+	seekable := func(s *slowSource) io.Reader { return s }
+	containers := []string{
+		"https://account.blob.core.windows.net/container",
+		"https://account.blob.core.windows.net/container2",
+	}
 	for name, tc := range map[string]struct {
-		source func(*slowSource) io.Reader
-		wait   time.Duration
+		source     func(*slowSource) io.Reader
+		containers []string
+		wait       time.Duration
 	}{
-		"seekable":    {func(s *slowSource) io.Reader { return s }, 10 * time.Second},
-		"pipe":        {func(s *slowSource) io.Reader { return pipeSource{s} }, 0},
-		"only reader": {func(s *slowSource) io.Reader { return struct{ io.Reader }{s} }, 0},
+		"seekable":              {seekable, containers, 10 * time.Second},
+		"seekable last attempt": {seekable, containers[:1], 0},
+		"pipe":                  {func(s *slowSource) io.Reader { return pipeSource{s} }, containers, 0},
+		"only reader":           {func(s *slowSource) io.Reader { return struct{ io.Reader }{s} }, containers, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -270,10 +324,7 @@ func TestBlockedSourceDoesNotHangFailedUpload(t *testing.T) {
 				src := &slowSource{release: make(chan struct{}), started: make(chan struct{})}
 				defer close(src.release)
 				ing := &Ingestion{
-					mgr: newFakeResourceManager([]string{
-						"https://account.blob.core.windows.net/container",
-						"https://account.blob.core.windows.net/container2",
-					}, []string{"https://account.queue.core.windows.net/queue"}, nil),
+					mgr: newFakeResourceManager(tc.containers, []string{"https://account.queue.core.windows.net/queue"}, nil),
 					uploadStream: func(context.Context, io.Reader, *azblob.Client, string, string, *azblob.UploadStreamOptions) (azblob.UploadStreamResponse, error) {
 						attempts++
 						<-src.started
@@ -313,7 +364,10 @@ func TestRewindFailureKeepsUploadError(t *testing.T) {
 
 	errUpload, errSeek := errors.New("upload failed"), errors.New("seek failed")
 	ing := &Ingestion{
-		mgr: newFakeResourceManager([]string{"https://account.blob.core.windows.net/container"}, []string{"https://account.queue.core.windows.net/queue"}, nil),
+		mgr: newFakeResourceManager([]string{
+			"https://account.blob.core.windows.net/container",
+			"https://account.blob.core.windows.net/container2",
+		}, []string{"https://account.queue.core.windows.net/queue"}, nil),
 		uploadStream: func(context.Context, io.Reader, *azblob.Client, string, string, *azblob.UploadStreamOptions) (azblob.UploadStreamResponse, error) {
 			return azblob.UploadStreamResponse{}, errUpload
 		},

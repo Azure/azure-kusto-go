@@ -229,28 +229,31 @@ func (i *Ingestion) UploadReaderToBlob(ctx context.Context, reader io.Reader, pr
 		srcErr, err := i.uploadSource(ctx, currentReader, client, containerName, blobName)
 		if err != nil {
 			lastErr = err
-			// Release the producer, which would otherwise stay blocked on the unread stream.
-			if gz, ok := currentReader.(*gzip.Streamer); ok {
+			gz, compressed := currentReader.(*gzip.Streamer)
+			if compressed {
+				// Release the producer, which would otherwise stay blocked on the unread stream.
 				_ = gz.Close()
-				if srcErr != nil {
-					return "", 0, sourceReadError(srcErr)
-				}
-				if isSeekable {
-					// The source can't be rewound while the producer may still be reading it.
-					if waitErr := waitForProducer(ctx, gz); waitErr != nil {
-						return "", 0, errors.E(errors.OpFileIngest, errors.KLocalFileSystem, fmt.Errorf("could not wait for the reader to be released: %w (upload error: %w)", waitErr, lastErr)).SetNoRetry()
-					}
-				}
+			}
+			if srcErr != nil {
+				return "", 0, sourceReadError(srcErr)
 			}
 			i.mgr.ReportStorageResourceResult(containerUri.Account(), false)
-			if isSeekable {
-				_, err = seeker.Seek(0, io.SeekStart)
-				if err != nil {
-					return "", 0, errors.E(errors.OpFileIngest, errors.KLocalFileSystem, fmt.Errorf("could not seek the reader to the start: %w (upload error: %w)", err, lastErr))
-				}
-				continue
+			if !isSeekable {
+				return "", 0, errors.E(errors.OpFileIngest, errors.KLocalFileSystem, fmt.Errorf("reader does not support seeking, cannot retry: %w", err))
 			}
-			return "", 0, errors.E(errors.OpFileIngest, errors.KLocalFileSystem, fmt.Errorf("reader does not support seeking, cannot retry: %w", err))
+			if attempts+1 >= len(containers) || attempts+1 >= StorageMaxRetryPolicy {
+				continue // This was the last attempt, so the source is not needed again.
+			}
+			if compressed {
+				// The source can't be rewound while the producer may still be reading it.
+				if waitErr := waitForProducer(ctx, gz); waitErr != nil {
+					return "", 0, errors.E(errors.OpFileIngest, errors.KLocalFileSystem, fmt.Errorf("could not wait for the reader to be released: %w (upload error: %w)", waitErr, lastErr)).SetNoRetry()
+				}
+			}
+			if _, err := seeker.Seek(0, io.SeekStart); err != nil {
+				return "", 0, errors.E(errors.OpFileIngest, errors.KLocalFileSystem, fmt.Errorf("could not seek the reader to the start: %w (upload error: %w)", err, lastErr))
+			}
+			continue
 		}
 
 		i.mgr.ReportStorageResourceResult(containerUri.Account(), true)
