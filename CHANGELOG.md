@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Null values added as query parameters or through the KQL builder are now written as typed null literals (such as `dynamic(null)` or `int(null)`). A null `Dynamic` was written as an empty `dynamic()`, and the other null types caused a panic.
 - KQL builders and query parameters now format negative timespans with a single leading sign and preserve the day component.
 - Closing an iterative dataset now cancels the query request made by `Client.IterativeQuery`, so a read that is blocked on the response body is interrupted and the body is closed. `Close()` starts the cancellation and does not wait for cleanup. Callers of `NewIterativeDataset` remain responsible for interrupting blocked reads on their own reader, and for closing it if construction fails (#364).
+- `Client.QueryToJson` now closes the response body after reading it.
+- Timespan values longer than a `time.Duration` can hold (about 292 years) now return a parse error. They used to wrap silently to a wrong duration.
+- A query that failed part way through no longer ends as if it had completed. When the context was cancelled or timed out, Client.Query and Client.IterativeQuery could sometimes return partial or empty results with no error, and a broken response stream could end a table's Rows() channel without an error; these cases now return the error. A V2TableCapacity or V2RowCapacity of 0 is now treated as 1, since a capacity of 0 could deadlock on a failed stream (#394).
 
 ## [1.2.4] - 2026-11-26
 
