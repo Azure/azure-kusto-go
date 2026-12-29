@@ -8,7 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-29
+
 ### Added
+
 - `azkustoingest.WithGzipProvider(azkustoingest.GzipKlauspost)` opts queued, streaming, and managed ingestion clients into klauspost gzip compression (https://github.com/klauspost/compress). Standard-library gzip remains the default.
 
 ### Fixed
@@ -26,9 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Closing an iterative dataset now cancels the query request made by `Client.IterativeQuery`, so a read that is blocked on the response body is interrupted and the body is closed. `Close()` starts the cancellation and does not wait for cleanup. Callers of `NewIterativeDataset` remain responsible for interrupting blocked reads on their own reader, and for closing it if construction fails (#364).
 - `Client.QueryToJson` now closes the response body after reading it.
 - Timespan values longer than a `time.Duration` can hold (about 292 years) now return a parse error. They used to wrap silently to a wrong duration.
-- A query that failed part way through no longer ends as if it had completed. When the context was cancelled or timed out, Client.Query and Client.IterativeQuery could sometimes return partial or empty results with no error, and a broken response stream could end a table's Rows() channel without an error; these cases now return the error. A V2TableCapacity or V2RowCapacity of 0 is now treated as 1, since a capacity of 0 could deadlock on a failed stream (#394).
+- A query that failed part way through no longer ends as if it had completed. When the context was cancelled or timed out, `Client.Query` and `Client.IterativeQuery` could sometimes return partial or empty results with no error, and a broken response stream could end a table's `Rows()` channel without an error; these cases now return the error. A `V2TableCapacity` or `V2RowCapacity` of 0 is now treated as 1, since a capacity of 0 could deadlock on a failed stream (#394).
 - When managed ingestion falls back to queued ingestion after compressing the data itself (the data is too large to stream, or streaming failed), the uploaded blob is now named `.gz`. It used to be named after the data format (such as `.csv`) although it held gzip data.
-- A query that failed part way through no longer ends as if it had completed. When the context was cancelled or timed out, `Client.Query` and `Client.IterativeQuery` could sometimes return partial or empty results with no error, and a broken response stream could end a table's Rows() channel without an error; these cases now return the error. A V2TableCapacity or V2RowCapacity of 0 is now treated as 1, since a capacity of 0 could deadlock on a failed stream (#394).
+
 
 ## [1.2.4] - 2026-11-26
 
