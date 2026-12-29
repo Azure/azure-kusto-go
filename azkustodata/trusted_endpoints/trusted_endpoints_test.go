@@ -1,6 +1,7 @@
 package trustedEndpoints
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -14,6 +15,116 @@ const chinaCloudLoginUrl = "https://login.partner.microsoftonline.cn"
 
 func validateEndpoint(address string, login_endpoint string) error {
 	return Instance.ValidateTrustedEndpoint(address, login_endpoint)
+}
+
+func TestTrustedEndpoints_RejectsUserInfo(t *testing.T) {
+	for _, endpoint := range []string{
+		"https://user:secret@kusto.kusto.windows.net",
+		"https://user@kusto.kusto.windows.net",
+		"https://evil.example.com@kusto.kusto.windows.net",
+		"user:secret@kusto.kusto.windows.net",
+	} {
+		err := validateEndpoint(endpoint, defaultPublicLoginUrl)
+		require.Error(t, err, endpoint)
+		require.Contains(t, err.Error(), "must not contain user info", endpoint)
+		require.NotContains(t, err.Error(), "secret", endpoint)
+	}
+
+	// A malformed URI fails parsing before the user info check; the parse error must not repeat it.
+	for _, endpoint := range []string{
+		"https://user:secret@mycluster.westus.kusto.windows.net:bad",
+		"https://user:secret@mycluster.westus.kusto.windows.net/%zz",
+	} {
+		err := validateEndpoint(endpoint, defaultPublicLoginUrl)
+		require.ErrorContains(t, err, "could not parse the endpoint", endpoint)
+		require.NotContains(t, err.Error(), "secret", endpoint)
+
+		err = Instance.ValidateTrustedEndpointLazy(endpoint, func() (string, error) { return defaultPublicLoginUrl, nil })
+		require.ErrorContains(t, err, "could not parse the endpoint", endpoint)
+		require.NotContains(t, err.Error(), "secret", endpoint)
+	}
+}
+
+func TestTrustedEndpoints_LoginEndpointResolvedOnlyForWellKnownHosts(t *testing.T) {
+	defer Instance.SetOverridePolicy(nil)
+	defer func() { require.NoError(t, Instance.AddTrustedHosts(nil, true)) }()
+	require.NoError(t, Instance.AddTrustedHosts([]MatchRule{{Suffix: "added.example.net", Exact: true}}, true))
+
+	resolve := func(calls *int, login string, err error) func() (string, error) {
+		return func() (string, error) {
+			*calls++
+			return login, err
+		}
+	}
+
+	for _, tt := range []struct {
+		endpoint  string
+		wantCalls int
+		wantErr   string
+	}{
+		// Never contacted: rejected or trusted from the host name alone.
+		{endpoint: "https://10.0.0.5", wantErr: "not trusted"},
+		{endpoint: "https://attacker.example.com", wantErr: "not trusted"},
+		{endpoint: "https://127.0.0.1"},
+		{endpoint: "https://added.example.net"},
+		// Well-known host: the login endpoint is needed to check the cloud.
+		{endpoint: "https://mycluster.westus.kusto.windows.net", wantCalls: 1},
+		{endpoint: "https://mycluster.kusto.chinacloudapi.cn", wantCalls: 1, wantErr: "not trusted"},
+	} {
+		calls := 0
+		err := Instance.ValidateTrustedEndpointLazy(tt.endpoint, resolve(&calls, defaultPublicLoginUrl, nil))
+		require.Equal(t, tt.wantCalls, calls, tt.endpoint)
+		if tt.wantErr == "" {
+			require.NoError(t, err, tt.endpoint)
+		} else {
+			require.ErrorContains(t, err, tt.wantErr, tt.endpoint)
+		}
+	}
+
+	// A failure to resolve the login endpoint is returned unchanged.
+	calls := 0
+	resolveErr := fmt.Errorf("metadata unavailable")
+	err := Instance.ValidateTrustedEndpointLazy("https://mycluster.westus.kusto.windows.net", resolve(&calls, "", resolveErr))
+	require.ErrorIs(t, err, resolveErr)
+
+	// An override policy is decided without the login endpoint.
+	Instance.SetOverridePolicy(func(host string) bool { return host == "approved.westus.kusto.windows.net" })
+	calls = 0
+	require.NoError(t, Instance.ValidateTrustedEndpointLazy("https://approved.westus.kusto.windows.net", resolve(&calls, defaultPublicLoginUrl, nil)))
+	require.ErrorContains(t, Instance.ValidateTrustedEndpointLazy("https://other.westus.kusto.windows.net", resolve(&calls, defaultPublicLoginUrl, nil)), "not trusted")
+	require.Zero(t, calls)
+}
+
+// Deferring the login endpoint must not change which well-known host is trusted for which cloud.
+func TestTrustedEndpoints_LazyLoginMatchesEagerForAllClouds(t *testing.T) {
+	data := WellKnownKustoEndpointsDataStruct{}
+	require.NoError(t, json.Unmarshal(jsonFile, &data))
+
+	var hosts []string
+	logins := []string{"", "https://login.unknown-cloud.example"}
+	for login, endpoints := range data.AllowedEndpointsByLogin {
+		logins = append(logins, login, strings.ToUpper(login))
+		for _, suffix := range endpoints.AllowedKustoSuffixes {
+			hosts = append(hosts, "mycluster"+suffix)
+		}
+		hosts = append(hosts, endpoints.AllowedKustoHostnames...)
+	}
+	require.NotEmpty(t, hosts)
+
+	for _, host := range hosts {
+		for _, login := range logins {
+			matcher, ok := Instance.matchers[strings.ToLower(login)]
+			wantTrusted := ok && matcher.isMatch(host)
+
+			calls := 0
+			err := Instance.ValidateTrustedEndpointLazy("https://"+host, func() (string, error) {
+				calls++
+				return login, nil
+			})
+			require.Equal(t, wantTrusted, err == nil, "host %q login %q: %v", host, login, err)
+			require.Equal(t, 1, calls, "host %q login %q", host, login)
+		}
+	}
 }
 
 func checkEndpoint(clusterName string, defaultPublicLoginUrl string, expectFail bool) error {
@@ -303,9 +414,18 @@ func TestWellTrustedEndpoints_EndpointsOverride(t *testing.T) {
 	Instance.SetOverridePolicy(func(host string) bool {
 		return false
 	})
-	err = checkEndpoint("https://kusto.kusto.windows.net", "", true)
+	// A rejecting override must not fall back to the well-known endpoints for the login endpoint.
+	err = checkEndpoint("https://kusto.kusto.windows.net", defaultPublicLoginUrl, true)
 	require.NoError(t, err)
-	err = checkEndpoint("https://bing.com", "", true)
+	err = checkEndpoint("https://bing.com", defaultPublicLoginUrl, true)
+	require.NoError(t, err)
+
+	Instance.SetOverridePolicy(func(host string) bool {
+		return host == "approved.westus.kusto.windows.net"
+	})
+	err = checkEndpoint("https://approved.westus.kusto.windows.net", defaultPublicLoginUrl, false)
+	require.NoError(t, err)
+	err = checkEndpoint("https://other.westus.kusto.windows.net", defaultPublicLoginUrl, true)
 	require.NoError(t, err)
 
 	Instance.SetOverridePolicy(nil)

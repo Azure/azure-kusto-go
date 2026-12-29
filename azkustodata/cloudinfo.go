@@ -90,7 +90,7 @@ func getMetadata(ctx context.Context, kustoUri string, httpClient *http.Client) 
 		// Handle internal server error as a special case and return as an error (to be consistent with other SDK's)
 		if resp.StatusCode >= 300 && resp.StatusCode != 404 {
 			return CloudInfo{}, kustoErrors.E(kustoErrors.OpCloudInfo, kustoErrors.KHTTPError, fmt.Errorf("error %s when querying endpoint %s",
-				resp.Status, u.String()),
+				resp.Status, u.Redacted()),
 			)
 		}
 

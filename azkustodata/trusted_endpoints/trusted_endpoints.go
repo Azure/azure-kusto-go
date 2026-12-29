@@ -170,9 +170,26 @@ func (trusted *TrustedEndpoints) AddTrustedHosts(rules []MatchRule, replace bool
 
 // ValidateTrustedEndpoint Validates the endpoint uri trusted
 func (trusted *TrustedEndpoints) ValidateTrustedEndpoint(endpoint string, loginEndpoint string) error {
+	return trusted.ValidateTrustedEndpointLazy(endpoint, func() (string, error) { return loginEndpoint, nil })
+}
+
+// ValidateTrustedEndpointLazy validates that the endpoint is trusted. loginEndpoint is only called when the host
+// matches one of the well-known Kusto endpoints and the login endpoint is needed to pick the cloud. Resolving the
+// login endpoint usually contacts the endpoint itself, so untrusted hosts are rejected before any request is sent.
+// An error returned by loginEndpoint is returned unchanged.
+func (trusted *TrustedEndpoints) ValidateTrustedEndpointLazy(endpoint string, loginEndpoint func() (string, error)) error {
 	u, err := url.Parse(endpoint)
 	if err != nil {
-		return err
+		// url.Error repeats the raw endpoint, which may contain credentials.
+		if urlErr, ok := err.(*url.Error); ok {
+			err = urlErr.Err
+		}
+		return errors.ES(errors.OpUnknown, errors.KClientArgs, "could not parse the endpoint: %s", err).SetNoRetry()
+	}
+
+	// HTTP clients disagree on authorities with user info, so the validated host might not be the one contacted.
+	if u.User != nil || (u.Host == "" && strings.Contains(endpoint, "@")) {
+		return errors.ES(errors.OpUnknown, errors.KClientArgs, "Kusto endpoint URI must not contain user info.").SetNoRetry()
 	}
 
 	// Use Hostname() so an explicit port (e.g. ":443") does not affect suffix matching.
@@ -207,26 +224,33 @@ func isLocalAddress(host string) bool {
 	return false
 }
 
-func (trusted *TrustedEndpoints) validateHostnameIsTrusted(host string, loginEndpoint string) error {
+func (trusted *TrustedEndpoints) validateHostnameIsTrusted(host string, loginEndpoint func() (string, error)) error {
 	// The loopback is unconditionally allowed (since we trust ourselves)
 	if isLocalAddress(host) {
 		return nil
 	}
 
-	// Either check the override matcher OR the matcher:
+	// A rejecting override must not fall back to the well-known endpoints.
 	override := trusted.overrideMatcher
 	if override != nil && override(host) {
 		return nil
-	} else {
-		matcher, ok := trusted.matchers[strings.ToLower(loginEndpoint)]
-		if ok && (*matcher).isMatch(host) {
-			return nil
-		}
 	}
 
 	matcher := trusted.additionalMatcher
 	if matcher != nil && matcher.isMatch(host) {
 		return nil
+	}
+
+	// Resolve the login endpoint only once the host is in at least one cloud's well-known endpoints.
+	if override == nil && trusted.isWellKnownInAnyCloud(host) {
+		login, err := loginEndpoint()
+		if err != nil {
+			return err
+		}
+		matcher, ok := trusted.matchers[strings.ToLower(login)]
+		if ok && matcher.isMatch(host) {
+			return nil
+		}
 	}
 
 	return errors.ES(
@@ -235,4 +259,13 @@ func (trusted *TrustedEndpoints) validateHostnameIsTrusted(host string, loginEnd
 		"Can't communicate with '%s' as this hostname is currently not trusted; please see https://aka.ms/kustotrustedendpoints.",
 		host,
 	).SetNoRetry()
+}
+
+func (trusted *TrustedEndpoints) isWellKnownInAnyCloud(host string) bool {
+	for _, matcher := range trusted.matchers {
+		if matcher.isMatch(host) {
+			return true
+		}
+	}
+	return false
 }
