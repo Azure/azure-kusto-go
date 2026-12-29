@@ -198,6 +198,11 @@ func (i *Ingestion) UploadReaderToBlob(ctx context.Context, reader io.Reader, pr
 	shouldCompress := ShouldCompress(&props, compression)
 	blobName := GenBlobName(i.db, i.table, nower(), filepath.Base(uuid.New().String()), filepath.Base(props.Source.OriginalSource), compression, shouldCompress, props.Ingestion.Additional.Format.String())
 	seeker, isSeekable := reader.(io.Seeker)
+	if isSeekable {
+		// Some sources implement io.Seeker but can't seek, such as an *os.File backed by a pipe.
+		_, err := seeker.Seek(0, io.SeekCurrent)
+		isSeekable = err == nil
+	}
 
 	size := int64(0)
 
@@ -221,27 +226,19 @@ func (i *Ingestion) UploadReaderToBlob(ctx context.Context, reader io.Reader, pr
 			currentReader = gzip.Compress(currentReader)
 		}
 
-		_, err = i.uploadStream(
-			ctx,
-			currentReader,
-			client,
-			containerName,
-			blobName,
-			&azblob.UploadStreamOptions{BlockSize: int64(i.bufferSize), Concurrency: i.maxBuffers},
-		)
-
+		srcErr, err := i.uploadSource(ctx, currentReader, client, containerName, blobName)
 		if err != nil {
 			lastErr = err
 			// Release the producer, which would otherwise stay blocked on the unread stream.
 			if gz, ok := currentReader.(*gzip.Streamer); ok {
 				_ = gz.Close()
+				if srcErr != nil {
+					return "", 0, sourceReadError(srcErr)
+				}
 				if isSeekable {
 					// The source can't be rewound while the producer may still be reading it.
-					if waitErr := gz.Wait(ctx); waitErr != nil {
+					if waitErr := waitForProducer(ctx, gz); waitErr != nil {
 						return "", 0, errors.E(errors.OpFileIngest, errors.KLocalFileSystem, fmt.Errorf("could not wait for the reader to be released: %w (upload error: %w)", waitErr, lastErr)).SetNoRetry()
-					}
-					if srcErr := gz.SourceErr(); srcErr != nil {
-						return "", 0, sourceReadError(srcErr, err)
 					}
 				}
 			}
@@ -402,22 +399,11 @@ func (i *Ingestion) localToBlob(ctx context.Context, from string, client *azblob
 		gstream.Reset(file)
 		defer gstream.Close()
 
-		_, err = i.uploadStream(
-			ctx,
-			gstream,
-			client,
-			container,
-			blobName,
-			&azblob.UploadStreamOptions{BlockSize: int64(i.bufferSize), Concurrency: i.maxBuffers},
-		)
-
+		srcErr, err := i.uploadSource(ctx, gstream, client, container, blobName)
+		if srcErr != nil {
+			return "", 0, sourceReadError(srcErr)
+		}
 		if err != nil {
-			_ = gstream.Close()
-			if gstream.Wait(ctx) == nil {
-				if srcErr := gstream.SourceErr(); srcErr != nil {
-					return "", 0, sourceReadError(srcErr, err)
-				}
-			}
 			return "", 0, errors.E(errors.OpFileIngest, errors.KBlobstore, fmt.Errorf("problem uploading to IngestBlob Storage: %w", err))
 		}
 		return fullUrl(client, container, blobName), gstream.InputSize(), nil
@@ -445,8 +431,43 @@ func (i *Ingestion) localToBlob(ctx context.Context, from string, client *azblob
 }
 
 // sourceReadError reports a failure of the data source. It is not a storage failure, so it is not retried.
-func sourceReadError(srcErr, uploadErr error) error {
-	return errors.E(errors.OpFileIngest, errors.KLocalFileSystem, fmt.Errorf("could not read the source: %w (upload error: %w)", srcErr, uploadErr)).SetNoRetry()
+func sourceReadError(srcErr error) error {
+	return errors.E(errors.OpFileIngest, errors.KLocalFileSystem, fmt.Errorf("could not read the source: %w", srcErr)).SetNoRetry()
+}
+
+// sourceErrReader records the error that ended the reader, other than io.EOF.
+type sourceErrReader struct {
+	io.Reader
+	err error
+}
+
+func (r *sourceErrReader) Read(b []byte) (int, error) {
+	n, err := r.Reader.Read(b)
+	if err != nil && err != io.EOF {
+		r.err = err
+	}
+	return n, err
+}
+
+// uploadSource uploads the reader to a blob. If reading failed, srcErr is that error and err is not nil: azblob takes
+// any error that wraps io.EOF as the end of the stream, and would report a partial upload as successful.
+func (i *Ingestion) uploadSource(ctx context.Context, reader io.Reader, client *azblob.Client, container, blob string) (srcErr, err error) {
+	src := &sourceErrReader{Reader: reader}
+	_, err = i.uploadStream(ctx, src, client, container, blob, &azblob.UploadStreamOptions{BlockSize: int64(i.bufferSize), Concurrency: i.maxBuffers})
+	if err == nil {
+		err = src.err
+	}
+	return src.err, err
+}
+
+// producerStopTimeout bounds the wait for a gzip producer that is blocked in the source's Read, which can't be interrupted.
+const producerStopTimeout = 10 * time.Second
+
+// waitForProducer waits for the producer of a closed streamer to stop using the source.
+func waitForProducer(ctx context.Context, gz *gzip.Streamer) error {
+	ctx, cancel := context.WithTimeout(ctx, producerStopTimeout)
+	defer cancel()
+	return gz.Wait(ctx)
 }
 
 func GenBlobName(databaseName string, tableName string, time time.Time, guid string, fileName string, compressionFileExtension ingestoptions.CompressionType, shouldCompress bool, dataFormat string) string {

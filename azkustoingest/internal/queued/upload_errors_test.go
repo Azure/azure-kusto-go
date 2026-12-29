@@ -3,13 +3,16 @@ package queued
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/Azure/azure-kusto-go/azkustoingest/internal/properties"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
@@ -45,24 +48,34 @@ func TestUploadErrorsKeepCauseAndReleaseProducers(t *testing.T) {
 
 	for _, count := range []int{1, 3, 4} {
 		for name, tc := range map[string]struct {
-			upload uploadStream
-			want   error
+			upload    uploadStream
+			sourceErr error
+			want      error
+			attempts  int
 		}{
-			"source error":  {readAll, errSource},
-			"upload unread": {failUnread, errUpload},
+			"source error": {readAll, errSource, errSource, 1},
+			// The source is healthy, so every attempt allowed by the retry policy is used.
+			"upload unread": {failUnread, io.EOF, errUpload, min(count, StorageMaxRetryPolicy)},
 		} {
-			newIngestion := func() *Ingestion {
+			newIngestion := func(attempts *int) *Ingestion {
 				return &Ingestion{
-					uploadStream: tc.upload,
-					mgr:          newFakeResourceManager(containers[:count], []string{"https://account.queue.core.windows.net/queue"}, nil),
+					uploadStream: func(ctx context.Context, r io.Reader, client *azblob.Client, container, blob string, o *azblob.UploadStreamOptions) (azblob.UploadStreamResponse, error) {
+						*attempts++
+						return tc.upload(ctx, r, client, container, blob, o)
+					},
+					mgr: newFakeResourceManager(containers[:count], []string{"https://account.queue.core.windows.net/queue"}, nil),
 				}
 			}
 
 			t.Run(name+" from reader "+string(rune('0'+count)), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					_, _, err := newIngestion().UploadReaderToBlob(t.Context(), failingSource{errSource}, props)
+					attempts := 0
+					_, _, err := newIngestion(&attempts).UploadReaderToBlob(t.Context(), failingSource{tc.sourceErr}, props)
 					if !errors.Is(err, tc.want) {
 						t.Fatalf("got err == %v, want it to wrap %v", err, tc.want)
+					}
+					if attempts != tc.attempts {
+						t.Fatalf("got %d upload attempts, want %d", attempts, tc.attempts)
 					}
 				})
 			})
@@ -76,9 +89,13 @@ func TestUploadErrorsKeepCauseAndReleaseProducers(t *testing.T) {
 					t.Fatal(err)
 				}
 				synctest.Test(t, func(t *testing.T) {
-					_, _, err := newIngestion().UploadLocalToBlob(t.Context(), from, props)
+					attempts := 0
+					_, _, err := newIngestion(&attempts).UploadLocalToBlob(t.Context(), from, props)
 					if !errors.Is(err, tc.want) {
 						t.Fatalf("got err == %v, want it to wrap %v", err, tc.want)
+					}
+					if attempts != tc.attempts {
+						t.Fatalf("got %d upload attempts, want %d", attempts, tc.attempts)
 					}
 				})
 			})
@@ -103,7 +120,10 @@ func (s *slowSource) Read([]byte) (int, error) {
 	return 0, io.EOF
 }
 
-func (s *slowSource) Seek(int64, int) (int64, error) {
+func (s *slowSource) Seek(_ int64, whence int) (int64, error) {
+	if whence == io.SeekCurrent {
+		return 0, nil // only checks that the source is seekable
+	}
 	s.seekDuring.Store(s.reading.Load())
 	s.seeks.Add(1)
 	return 0, nil
@@ -180,10 +200,113 @@ func TestSourceErrorsAreNotRetried(t *testing.T) {
 	})
 }
 
+// okTransport accepts every storage request.
+type okTransport struct{}
+
+func (okTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		_, _ = io.Copy(io.Discard, req.Body)
+		_ = req.Body.Close()
+	}
+	return &http.Response{StatusCode: http.StatusCreated, Header: http.Header{}, Body: http.NoBody, Request: req}, nil
+}
+
+// azblob takes an error that wraps io.EOF as the end of the stream, so this uses its real uploader.
+func TestSourceErrorWrappingEOFIsNotTakenAsComplete(t *testing.T) {
+	t.Parallel()
+
+	errSource := fmt.Errorf("connection lost: %w", io.EOF)
+	for name, tc := range map[string]struct {
+		source       io.Reader
+		dontCompress bool // as set by managed ingestion, which passes a stream that is already compressed
+	}{
+		"compressed seekable":       {failingSource{errSource}, false},
+		"compressed not seekable":   {struct{ io.Reader }{failingSource{errSource}}, false},
+		"uncompressed seekable":     {failingSource{errSource}, true},
+		"uncompressed not seekable": {struct{ io.Reader }{failingSource{errSource}}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ing := &Ingestion{
+				http:       &http.Client{Transport: okTransport{}},
+				bufferSize: BlockSize,
+				maxBuffers: 1,
+				mgr:        newFakeResourceManager([]string{"https://account.blob.core.windows.net/container"}, []string{"https://account.queue.core.windows.net/queue"}, nil),
+				uploadStream: func(ctx context.Context, r io.Reader, client *azblob.Client, container, blob string, o *azblob.UploadStreamOptions) (azblob.UploadStreamResponse, error) {
+					return client.UploadStream(ctx, container, blob, r, o)
+				},
+			}
+			props := properties.All{
+				Ingestion: properties.Ingestion{Additional: properties.Additional{Format: properties.CSV}},
+				Source:    properties.SourceOptions{DontCompress: tc.dontCompress},
+			}
+
+			if _, _, err := ing.UploadReaderToBlob(t.Context(), tc.source, props); !errors.Is(err, errSource) {
+				t.Fatalf("got err == %v, want it to wrap %v", err, errSource)
+			}
+		})
+	}
+}
+
+// pipeSource implements io.Seeker but can't seek, like an *os.File backed by a pipe.
+type pipeSource struct{ *slowSource }
+
+func (pipeSource) Seek(int64, int) (int64, error) { return 0, errors.New("illegal seek") }
+
+func TestBlockedSourceDoesNotHangFailedUpload(t *testing.T) {
+	t.Parallel()
+
+	errUpload := errors.New("upload failed")
+	for name, tc := range map[string]struct {
+		source func(*slowSource) io.Reader
+		wait   time.Duration
+	}{
+		"seekable":    {func(s *slowSource) io.Reader { return s }, 10 * time.Second},
+		"pipe":        {func(s *slowSource) io.Reader { return pipeSource{s} }, 0},
+		"only reader": {func(s *slowSource) io.Reader { return struct{ io.Reader }{s} }, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				attempts := 0
+				src := &slowSource{release: make(chan struct{}), started: make(chan struct{})}
+				defer close(src.release)
+				ing := &Ingestion{
+					mgr: newFakeResourceManager([]string{
+						"https://account.blob.core.windows.net/container",
+						"https://account.blob.core.windows.net/container2",
+					}, []string{"https://account.queue.core.windows.net/queue"}, nil),
+					uploadStream: func(context.Context, io.Reader, *azblob.Client, string, string, *azblob.UploadStreamOptions) (azblob.UploadStreamResponse, error) {
+						attempts++
+						<-src.started
+						return azblob.UploadStreamResponse{}, errUpload
+					},
+				}
+
+				start := time.Now()
+				_, _, err := ing.UploadReaderToBlob(context.Background(), tc.source(src), properties.All{Ingestion: properties.Ingestion{Additional: properties.Additional{Format: properties.CSV}}})
+				if !errors.Is(err, errUpload) {
+					t.Fatalf("got err == %v, want it to wrap %v", err, errUpload)
+				}
+				if waited := time.Since(start); waited != tc.wait {
+					t.Errorf("waited %v for the blocked source, want %v", waited, tc.wait)
+				}
+				if attempts != 1 || src.seeks.Load() != 0 {
+					t.Errorf("got %d upload attempts and %d rewinds, want 1 and 0", attempts, src.seeks.Load())
+				}
+			})
+		})
+	}
+}
+
+// unseekableSource reports its position but can't be rewound.
 type unseekableSource struct{ err error }
 
-func (unseekableSource) Read([]byte) (int, error)         { return 0, io.EOF }
-func (u unseekableSource) Seek(int64, int) (int64, error) { return 0, u.err }
+func (unseekableSource) Read([]byte) (int, error) { return 0, io.EOF }
+func (u unseekableSource) Seek(_ int64, whence int) (int64, error) {
+	if whence == io.SeekCurrent {
+		return 0, nil
+	}
+	return 0, u.err
+}
 
 func TestRewindFailureKeepsUploadError(t *testing.T) {
 	t.Parallel()
