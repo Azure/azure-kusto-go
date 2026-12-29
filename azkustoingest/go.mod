@@ -3,7 +3,7 @@ module github.com/Azure/azure-kusto-go/azkustoingest
 go 1.25.0
 
 require (
-	github.com/Azure/azure-kusto-go/azkustodata v1.2.4
+	github.com/Azure/azure-kusto-go/azkustodata v1.3.0
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.20.0
 	github.com/Azure/azure-sdk-for-go/sdk/data/aztables v1.4.1
 	github.com/Azure/azure-sdk-for-go/sdk/storage/azblob v1.6.3
@@ -11,6 +11,7 @@ require (
 	github.com/cenkalti/backoff/v4 v4.3.0
 	github.com/gofrs/uuid v4.4.0+incompatible
 	github.com/google/uuid v1.6.0
+	github.com/klauspost/compress v1.21.0
 	github.com/kylelemons/godebug v1.1.0
 	github.com/stretchr/testify v1.11.1
 	go.uber.org/goleak v1.3.0

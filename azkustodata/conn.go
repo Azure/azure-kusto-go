@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	stdErrors "errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -37,11 +38,20 @@ type Conn struct {
 func NewConn(endpoint string, auth Authorization, client *http.Client, clientDetails *ClientDetails) (*Conn, error) {
 	u, err := url.Parse(endpoint)
 	if err != nil {
-		return nil, errors.ES(errors.OpServConn, errors.KClientArgs, "could not parse the endpoint(%s): %s", endpoint, err).SetNoRetry()
+		// url.Error repeats the raw endpoint, which may contain credentials.
+		var urlErr *url.Error
+		if stdErrors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
+		return nil, errors.ES(errors.OpServConn, errors.KClientArgs, "could not parse the endpoint: %s", err).SetNoRetry()
 	}
 
 	if endpoint == "" {
 		return nil, errors.ES(errors.OpQuery, errors.KClientArgs, "endpoint cannot be empty")
+	}
+
+	if u.User != nil {
+		return nil, errors.ES(errors.OpServConn, errors.KClientArgs, "Kusto endpoint URI must not contain user info.").SetNoRetry()
 	}
 
 	if (u.Scheme != "https") && auth.TokenProvider.AuthorizationRequired() {
@@ -214,12 +224,21 @@ func (c *Conn) validateEndpoint(ctx context.Context, op errors.Op) error {
 		return nil
 	}
 
-	cloud, err := getMetadata(ctx, c.endpoint, c.client)
-	if err != nil {
-		return errors.ES(op, errors.KHTTPError, "could not validate endpoint: failed to retrieve auth metadata: %s", err)
+	// The auth metadata is only fetched if the host is a well-known Kusto endpoint whose cloud has to be checked,
+	// so no request is sent to a host that can never be trusted.
+	var metadataErr error
+	err := truestedEndpoints.Instance.ValidateTrustedEndpointLazy(c.endpoint, func() (string, error) {
+		cloud, err := getMetadata(ctx, c.endpoint, c.client)
+		if err != nil {
+			metadataErr = err
+			return "", err
+		}
+		return cloud.LoginEndpoint, nil
+	})
+	if metadataErr != nil {
+		return errors.ES(op, errors.KHTTPError, "could not validate endpoint: failed to retrieve auth metadata: %s", metadataErr)
 	}
-
-	if err := truestedEndpoints.Instance.ValidateTrustedEndpoint(c.endpoint, cloud.LoginEndpoint); err != nil {
+	if err != nil {
 		return errors.ES(op, errors.KClientArgs, "could not validate endpoint: %s", err).SetNoRetry()
 	}
 

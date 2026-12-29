@@ -12,6 +12,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Ingestion with gzip compression now returns the error from the source reader, instead of ending the compressed stream normally and accepting partial data.
 - Failed queued and streaming ingestion uploads now wrap the underlying error (including a source reader error) instead of returning only a message. A source read error in a stream or compressed file upload is returned without retrying on another container, a source error that wraps `io.EOF` is no longer taken as the end of the data, a seekable source is not rewound until the previous gzip producer has stopped reading it (the upload is not retried if that takes more than 10 seconds) and is no longer rewound after the last attempt, and failed uploads (including managed ingestion) no longer leave gzip producer goroutines blocked. For streaming ingestion the wrapping is in `azkustodata`: release it before bumping it in `azkustoingest`.
+
+## [1.3.0] - 2026-12-29
+
+### Added
+
+- `azkustoingest.WithGzipProvider(azkustoingest.GzipKlauspost)` opts queued, streaming, and managed ingestion clients into klauspost gzip compression (https://github.com/klauspost/compress). Standard-library gzip remains the default.
+
+### Fixed
+
+- `TrustedEndpoints.SetOverridePolicy` now takes precedence over the well-known Kusto endpoints.
+- Cluster URIs containing user info are now rejected.
+- Endpoints that can't be trusted from their host name are now rejected before the auth metadata request. Added `TrustedEndpoints.ValidateTrustedEndpointLazy`.
+- An HTTP client passed to `WithHttpClient` no longer follows redirects unless it sets its own `CheckRedirect`. The client passed in is not modified.
 - `NewConnectionStringBuilder` keeps everything after the first `=` in a value. An application key, password or token containing `=` was silently truncated, so authentication failed.
 - Query and management request bodies are no longer built in a pooled buffer. `http.Client.Do` can return before the transport has finished sending the body (an early response, an error, a cancelled context), and the buffer, already back in the pool, could be reset and refilled by the next request while still being sent: a data race that could send one request with another's body.
 - Streaming ingestion now rejects database and table names that are empty, `.`, `..`, or contain `/` or `\`, instead of building a request URL with a different path. The payload is closed when a request is rejected before it is sent. `azkustoingest` streaming and managed ingestion check the names before opening, reading or compressing the payload; empty names, names containing `/` or `\`, and malformed percent escapes are rejected. Managed ingestion sends `.`/`..` names to queued ingestion instead of streaming. These early checks also apply with the `azkustodata` version currently required by `azkustoingest`. Release `azkustodata` before bumping it in `azkustoingest`.
@@ -21,7 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Closing an iterative dataset now cancels the query request made by `Client.IterativeQuery`, so a read that is blocked on the response body is interrupted and the body is closed. `Close()` starts the cancellation and does not wait for cleanup. Callers of `NewIterativeDataset` remain responsible for interrupting blocked reads on their own reader, and for closing it if construction fails (#364).
 - `Client.QueryToJson` now closes the response body after reading it.
 - Timespan values longer than a `time.Duration` can hold (about 292 years) now return a parse error. They used to wrap silently to a wrong duration.
-- A query that failed part way through no longer ends as if it had completed. When the context was cancelled or timed out, Client.Query and Client.IterativeQuery could sometimes return partial or empty results with no error, and a broken response stream could end a table's Rows() channel without an error; these cases now return the error. A V2TableCapacity or V2RowCapacity of 0 is now treated as 1, since a capacity of 0 could deadlock on a failed stream (#394).
+- A query that failed part way through no longer ends as if it had completed. When the context was cancelled or timed out, `Client.Query` and `Client.IterativeQuery` could sometimes return partial or empty results with no error, and a broken response stream could end a table's `Rows()` channel without an error; these cases now return the error. A `V2TableCapacity` or `V2RowCapacity` of 0 is now treated as 1, since a capacity of 0 could deadlock on a failed stream (#394).
+- When managed ingestion falls back to queued ingestion after compressing the data itself (the data is too large to stream, or streaming failed), the uploaded blob is now named `.gz`. It used to be named after the data format (such as `.csv`) although it held gzip data.
+
 
 ## [1.2.4] - 2026-11-26
 
