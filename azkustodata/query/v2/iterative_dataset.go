@@ -59,6 +59,10 @@ func NewIterativeDataset(ctx context.Context, r io.ReadCloser, ioCapacity int, r
 
 	ctx, cancel := context.WithCancel(ctx)
 
+	// The error that ends a stream needs a buffer slot to wait in, see sendLast.
+	rowCapacity = max(rowCapacity, 1)
+	tableCapacity = max(tableCapacity, 1)
+
 	d := &iterativeDataset{
 		BaseDataset:     query.NewBaseDataset(ctx, errors.OpQuery, PrimaryResultTableKind),
 		results:         make(chan query.TableResult, tableCapacity),
@@ -124,19 +128,16 @@ func parseRoutine(d *iterativeDataset, cancel context.CancelFunc) {
 
 	err := readDataSet(d)
 	if err != nil {
-		select {
-		case d.results <- query.TableResultError(err):
-		case <-d.Context().Done():
-		}
-		cancel()
+		sendLast(d.Context(), d.results, query.TableResultError(err))
 	}
+	// Close this first: finishing the table can wait for a consumer that is still ranging over the tables.
+	close(d.results)
 
 	if d.currentTable != nil {
 		d.currentTable.finishTable([]OneApiError{}, err)
 	}
 
 	cancel()
-	close(d.results)
 }
 
 func readDataSet(d *iterativeDataset) error {
@@ -203,6 +204,12 @@ func readDataSet(d *iterativeDataset) error {
 // nextFrame reads the next frame from the buffered channel.
 // It doesn't parse the frame yet, but peeks the frame type to determine how to handle it.
 func nextFrame(d *iterativeDataset) (*json.Decoder, FrameType, error) {
+	// The select below can still pick a buffered frame after cancellation, when rows or tables may already have
+	// been dropped, so the stream must not go on to complete successfully.
+	if d.Context().Err() != nil {
+		return nil, "", errors.ES(errors.OpQuery, errors.KInternal, "context cancelled")
+	}
+
 	var line []byte
 	select {
 	case <-d.Context().Done():

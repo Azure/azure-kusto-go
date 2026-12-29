@@ -149,3 +149,20 @@ func TestIterativeQueryClosesBodyOnInvalidResponse(t *testing.T) {
 	waitClosed(t, body.closed, "response body close")
 	require.EqualValues(t, 1, body.closeCount.Load())
 }
+
+// TestQueryToJsonClosesBody checks that QueryToJson closes the response body that it reads.
+func TestQueryToJsonClosesBody(t *testing.T) {
+	srv, _ := toDatasetServer(t, `{"ok":true}`, false)
+	tt := &trackingTransport{base: http.DefaultTransport}
+	client, err := New(NewConnectionStringBuilder(srv.URL), WithHttpClient(&http.Client{Transport: tt}))
+	require.NoError(t, err)
+	defer client.Close()
+
+	got, err := client.QueryToJson(t.Context(), "db", kql.New("print 1"))
+	require.NoError(t, err)
+	require.Equal(t, `{"ok":true}`, got)
+
+	body := tt.body.Load()
+	require.NotNil(t, body)
+	require.EqualValues(t, 1, body.closeCount.Load())
+}
