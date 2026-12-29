@@ -106,14 +106,28 @@ func getCommonCloudInfo(ctx context.Context, kcsb *ConnectionStringBuilder, http
 		return nil, nil, "", fmt.Errorf("error: No http client provided")
 	}
 
-	cloud, err := getMetadata(ctx, kcsb.DataSource, client)
+	// The metadata determines the token audience and authority, so its source must itself be trusted,
+	// independently of the endpoint the token is later sent to. Untrusted hosts are rejected before the
+	// metadata request is sent.
+	var cloud *CloudInfo
+	err := truestedEndpoints.Instance.ValidateTrustedEndpointLazy(kcsb.DataSource, func() (string, error) {
+		ci, err := getMetadata(ctx, kcsb.DataSource, client)
+		if err != nil {
+			return "", err
+		}
+		cloud = &ci
+		return ci.LoginEndpoint, nil
+	})
 	if err != nil {
 		return nil, nil, "", err
 	}
-	// The metadata determines the token audience and authority, so its source must itself be trusted,
-	// independently of the endpoint the token is later sent to.
-	if err := truestedEndpoints.Instance.ValidateTrustedEndpoint(kcsb.DataSource, cloud.LoginEndpoint); err != nil {
-		return nil, nil, "", err
+	// Hosts trusted without the login endpoint (loopback, override policy, additional hosts) still need the metadata.
+	if cloud == nil {
+		ci, err := getMetadata(ctx, kcsb.DataSource, client)
+		if err != nil {
+			return nil, nil, "", err
+		}
+		cloud = &ci
 	}
 	cliOpts := kcsb.ClientOptions
 	appClientId := kcsb.ApplicationClientId
@@ -131,5 +145,5 @@ func getCommonCloudInfo(ctx context.Context, kcsb *ConnectionStringBuilder, http
 	if isEmpty(appClientId) {
 		appClientId = cloud.KustoClientAppID
 	}
-	return &cloud, cliOpts, appClientId, nil
+	return cloud, cliOpts, appClientId, nil
 }
