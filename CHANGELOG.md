@@ -10,13 +10,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A v2 iterative query that failed part way through no longer ends as if it had completed. When the context was cancelled or timed out, `Client.Query` and `Client.IterativeQuery` could randomly return partial or empty results with no error, and a broken response stream could end a table without an error on its `Rows()` channel. A `V2TableCapacity` or `V2RowCapacity` of 0 is now treated as 1, since a capacity of 0 tables could deadlock on a failed stream.
+- `NewConnectionStringBuilder` keeps everything after the first `=` in a value. An application key, password or token containing `=` was silently truncated, so authentication failed.
 - Query and management request bodies are no longer built in a pooled buffer. `http.Client.Do` can return before the transport has finished sending the body (an early response, an error, a cancelled context), and the buffer, already back in the pool, could be reset and refilled by the next request while still being sent: a data race that could send one request with another's body.
 - Streaming ingestion now rejects database and table names that are empty, `.`, `..`, or contain `/` or `\`, instead of building a request URL with a different path. The payload is closed when a request is rejected before it is sent. `azkustoingest` streaming and managed ingestion check the names before opening, reading or compressing the payload; empty names, names containing `/` or `\`, and malformed percent escapes are rejected. Managed ingestion sends `.`/`..` names to queued ingestion instead of streaming. These early checks also apply with the `azkustodata` version currently required by `azkustoingest`. Release `azkustodata` before bumping it in `azkustoingest`.
 - KQL string literals and query parameters now escape characters outside the Basic Multilingual Plane (such as emoji) with the eight-digit `\U` form, instead of a `\u` escape that decoded to a different string.
 - Null values added as query parameters or through the KQL builder are now written as typed null literals (such as `dynamic(null)` or `int(null)`). A null `Dynamic` was written as an empty `dynamic()`, and the other null types caused a panic.
 - KQL builders and query parameters now format negative timespans with a single leading sign and preserve the day component.
 - Closing an iterative dataset now cancels the query request made by `Client.IterativeQuery`, so a read that is blocked on the response body is interrupted and the body is closed. `Close()` starts the cancellation and does not wait for cleanup. Callers of `NewIterativeDataset` remain responsible for interrupting blocked reads on their own reader, and for closing it if construction fails (#364).
+- `Client.QueryToJson` now closes the response body after reading it.
+- Timespan values longer than a `time.Duration` can hold (about 292 years) now return a parse error. They used to wrap silently to a wrong duration.
+- A query that failed part way through no longer ends as if it had completed. When the context was cancelled or timed out, Client.Query and Client.IterativeQuery could sometimes return partial or empty results with no error, and a broken response stream could end a table's Rows() channel without an error; these cases now return the error. A V2TableCapacity or V2RowCapacity of 0 is now treated as 1, since a capacity of 0 could deadlock on a failed stream (#394).
 
 ## [1.2.4] - 2026-11-26
 

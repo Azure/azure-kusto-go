@@ -200,7 +200,7 @@ func NewConnectionStringBuilder(connStr string) *ConnectionStringBuilder {
 		if isEmpty(strings.Trim(kvp, " ")) {
 			continue
 		}
-		kvparr := strings.Split(kvp, "=")
+		kvparr := strings.SplitN(kvp, "=", 2)
 		val := strings.Trim(kvparr[1], " ")
 		if isEmpty(val) {
 			continue
