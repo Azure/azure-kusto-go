@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/Azure/azure-kusto-go/azkustoingest/ingestoptions"
 	"io"
+	"net/url"
 	"os"
+	"strings"
 
 	"github.com/Azure/azure-kusto-go/azkustodata"
 	"github.com/Azure/azure-kusto-go/azkustodata/errors"
+	"github.com/Azure/azure-kusto-go/azkustoingest/ingestoptions"
 	"github.com/Azure/azure-kusto-go/azkustoingest/internal/gzip"
 	"github.com/Azure/azure-kusto-go/azkustoingest/internal/properties"
 	"github.com/Azure/azure-kusto-go/azkustoingest/internal/queued"
@@ -106,6 +108,13 @@ func prepFileAndProps(fPath string, props *properties.All, options []FileOption,
 		}
 	}
 
+	// Checked before the source is opened, so a source that blocks on open (such as a named pipe) is not opened
+	// for a destination that cannot be streamed to.
+	streamable, err := checkStreamingDestination(props)
+	if err != nil {
+		return nil, err, true
+	}
+
 	local, err := queued.IsLocalPath(fPath)
 	if err != nil {
 		return nil, err, local
@@ -123,6 +132,14 @@ func prepFileAndProps(fPath string, props *properties.All, options []FileOption,
 	}
 
 	props.Source.DontCompress = !queued.ShouldCompress(props, compression)
+
+	if !streamable {
+		if client == StreamingClient {
+			return nil, notStreamableError(props), true
+		}
+		// Managed ingestion sends it to queued ingestion, which opens the file itself.
+		return nil, nil, true
+	}
 
 	file, err := os.Open(fPath)
 	if err != nil {
@@ -148,6 +165,15 @@ func (i *Streaming) FromReader(ctx context.Context, reader io.Reader, options ..
 }
 
 func streamImpl(c streamIngestor, ctx context.Context, payload io.Reader, props properties.All, isBlobUri bool) (*Result, error) {
+	// Checked before compression starts, so a rejected request does not leave a goroutine reading the payload.
+	streamable, err := checkStreamingDestination(&props)
+	if err != nil {
+		return nil, err
+	}
+	if !streamable {
+		return nil, notStreamableError(&props)
+	}
+
 	compress := queued.ShouldCompress(&props, ingestoptions.CTUnknown)
 	if compress && !isBlobUri {
 		payload = gzip.Compress(payload)
@@ -157,7 +183,7 @@ func streamImpl(c streamIngestor, ctx context.Context, payload io.Reader, props 
 		props.Ingestion.Additional.Format = CSV
 	}
 
-	err := c.StreamIngest(ctx, props.Ingestion.DatabaseName, props.Ingestion.TableName, payload, props.Ingestion.Additional.Format,
+	err = c.StreamIngest(ctx, props.Ingestion.DatabaseName, props.Ingestion.TableName, payload, props.Ingestion.Additional.Format,
 		props.Ingestion.Additional.IngestionMappingRef,
 		props.Streaming.ClientRequestId,
 		isBlobUri)
@@ -205,4 +231,26 @@ func generateBlobUriPayloadReader(fPath string) io.Reader {
 		},
 	)
 	return io.NopCloser(buf)
+}
+
+func notStreamableError(props *properties.All) error {
+	return errors.ES(errors.OpIngestStream, errors.KClientArgs, "invalid database or table name for streaming ingestion: %q/%q",
+		props.Ingestion.DatabaseName, props.Ingestion.TableName).SetNoRetry()
+}
+
+// checkStreamingDestination reports whether the database and table can be addressed by the streaming ingestion URL
+// path. Empty names, path separators, and malformed percent escapes are rejected. "." and ".." use valid identifier
+// characters but cannot be used as URL path segments, so they are reported as not streamable.
+func checkStreamingDestination(props *properties.All) (bool, error) {
+	streamable := true
+	for _, name := range []string{props.Ingestion.DatabaseName, props.Ingestion.TableName} {
+		_, escapeErr := url.PathUnescape(name)
+		if name == "" || strings.ContainsAny(name, "/\\") || escapeErr != nil {
+			return false, errors.ES(errors.OpIngestStream, errors.KClientArgs, "invalid database or table name for streaming ingestion: %q", name).SetNoRetry()
+		}
+		if name == "." || name == ".." {
+			streamable = false
+		}
+	}
+	return streamable, nil
 }

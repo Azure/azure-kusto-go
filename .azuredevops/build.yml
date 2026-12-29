@@ -238,4 +238,4 @@ jobs:
     condition: succeededOrFailed()
     inputs:
       targetPath: $(Agent.TempDirectory)/go-test-results
-      artifact: go-test-results
+      artifact: go-test-results-stage$(System.StageAttempt)-job$(System.JobAttempt)

@@ -4,18 +4,22 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"github.com/Azure/azure-kusto-go/azkustodata"
 	"io"
+	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/Azure/azure-kusto-go/azkustodata"
 	"github.com/Azure/azure-kusto-go/azkustodata/errors"
 	"github.com/Azure/azure-kusto-go/azkustoingest/internal/gzip"
 	"github.com/Azure/azure-kusto-go/azkustoingest/internal/properties"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 )
 
 type streamIngestFunc func(ctx context.Context, db, table string, payload io.Reader, format azkustodata.DataFormatForStreaming, mappingName string, clientRequestId string, isBlobUri bool) error
@@ -222,4 +226,119 @@ func TestStreaming(t *testing.T) {
 		})
 	}
 
+}
+
+type failingTransport struct{ t *testing.T }
+
+func (f failingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	f.t.Errorf("unexpected request to %s", req.URL)
+	return nil, fmt.Errorf("unexpected request")
+}
+
+func TestIngestionRejectsMalformedDestinationEscapes(t *testing.T) {
+	kcsb := azkustodata.NewConnectionStringBuilder("https://streamescape.westus.kusto.windows.net").WithApplicationToken("app", "token")
+	opts := []Option{WithDefaultDatabase("db"), WithDefaultTable("t"), WithHttpClient(&http.Client{Transport: failingTransport{t: t}})}
+	streaming, err := NewStreaming(kcsb, opts...)
+	require.NoError(t, err)
+	defer streaming.Close()
+	managed, err := NewManaged(kcsb, opts...)
+	require.NoError(t, err)
+	defer managed.Close()
+
+	ctx := context.Background()
+	missingFile := filepath.Join(t.TempDir(), "missing.csv")
+	for name, client := range map[string]Ingestor{"streaming": streaming, "managed": managed} {
+		t.Run(name, func(t *testing.T) {
+			for _, opt := range []FileOption{Table("t%"), Database("db%2"), Table("t%2Z")} {
+				_, fileErr := client.FromFile(ctx, missingFile, opt)
+				_, readerErr := client.FromReader(ctx, strings.NewReader("a"), opt)
+				for _, err := range []error{fileErr, readerErr} {
+					require.ErrorContains(t, err, "invalid database or table name")
+					argErr, ok := errors.GetKustoError(err)
+					require.True(t, ok)
+					assert.Equal(t, errors.KClientArgs, argErr.Kind)
+					assert.False(t, errors.Retry(err))
+				}
+			}
+		})
+	}
+}
+
+// Not parallel, so goleak only sees goroutines started by this test.
+func TestStreamingFromReaderInvalidTableStopsCompression(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	kcsb := azkustodata.NewConnectionStringBuilder("https://streamleak.westus.kusto.windows.net").WithApplicationToken("app", "token")
+	streaming, err := NewStreaming(kcsb, WithDefaultDatabase("db"), WithDefaultTable(".."),
+		WithHttpClient(&http.Client{Transport: failingTransport{t: t}}))
+	require.NoError(t, err)
+	defer streaming.Close()
+
+	_, err = streaming.FromReader(context.Background(), strings.NewReader(strings.Repeat("a,b,c\n", 1<<20)))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid database or table name")
+
+	// A reader that never produces data must not leave the compressor blocked on input.
+	pr, pw := io.Pipe()
+	t.Cleanup(func() { _ = pw.Close() }) // runs after goleak.VerifyNone, so it cannot hide a blocked reader
+	_, err = streaming.FromReader(context.Background(), pr)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid database or table name")
+
+	for _, opt := range []FileOption{Table("a/b"), Table(""), Database("")} {
+		_, err = streaming.FromReader(context.Background(), strings.NewReader("a"), opt)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid database or table name")
+	}
+}
+
+type recordingTransport struct {
+	mu    sync.Mutex
+	paths []string
+}
+
+func (r *recordingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.paths = append(r.paths, req.URL.Path)
+	return nil, fmt.Errorf("unexpected request")
+}
+
+// Not parallel, so goleak only sees goroutines started by this test.
+func TestManagedFromReaderInvalidTableStopsBeforeReading(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	rt := &recordingTransport{}
+	kcsb := azkustodata.NewConnectionStringBuilder("https://managedleak.westus.kusto.windows.net").WithApplicationToken("app", "token")
+	managed, err := NewManaged(kcsb, WithDefaultDatabase("db"), WithDefaultTable("t"), WithHttpClient(&http.Client{Transport: rt}))
+	require.NoError(t, err)
+	defer managed.Close()
+
+	pr, pw := io.Pipe()
+	t.Cleanup(func() { _ = pw.Close() }) // runs after goleak.VerifyNone, so it cannot hide a blocked reader
+	for _, opt := range []FileOption{Table("a/b"), Table(""), Database("")} {
+		_, err = managed.FromReader(context.Background(), pr, opt)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid database or table name")
+	}
+	assert.Empty(t, rt.paths, "no request must be sent")
+}
+
+func TestManagedDotOnlyTableSkipsStreaming(t *testing.T) {
+	rt := &recordingTransport{}
+	kcsb := azkustodata.NewConnectionStringBuilder("https://manageddots.westus.kusto.windows.net").WithApplicationToken("app", "token")
+	managed, err := NewManaged(kcsb, WithDefaultDatabase("db"), WithDefaultTable("t"), WithHttpClient(&http.Client{Transport: rt}))
+	require.NoError(t, err)
+	defer managed.Close()
+
+	// Queued ingestion fails here because the transport rejects every request; only the routing is checked.
+	_, err = managed.FromReader(context.Background(), strings.NewReader("a"), Table(".."))
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "invalid database or table name", "dot-only names must go to queued ingestion")
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	assert.NotEmpty(t, rt.paths, "queued ingestion must have been attempted")
+	for _, p := range rt.paths {
+		assert.NotContains(t, p, "/v1/rest/ingest", "dot-only names must not be sent to the streaming endpoint")
+	}
 }

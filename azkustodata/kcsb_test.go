@@ -48,6 +48,16 @@ func TestGetConnectionStringBuilder(t *testing.T) {
 				InteractiveLogin:     false,
 			},
 		},
+		{
+			name:             "test_conn_string_values_with_equals",
+			connectionString: "https://endpoint;application client id=1234;application key=a=b==;authority id=5678",
+			want: ConnectionStringBuilder{
+				DataSource:          "https://endpoint",
+				ApplicationClientId: "1234",
+				ApplicationKey:      "a=b==",
+				AuthorityId:         "5678",
+			},
+		},
 	}
 
 	for _, test := range tests {
