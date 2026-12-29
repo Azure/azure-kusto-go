@@ -8,11 +8,7 @@ on:
       - "azkustoingest/**"
 
 permissions:
-  checks: write
-  pull-requests: write
-  packages: write
-  deployments: write
-  contents: write
+  contents: write # required to create the GitHub release
 
 jobs:
   build-data:
@@ -23,7 +19,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Release
-        uses: docker://antonyurchenko/git-release:v6
+        uses: docker://antonyurchenko/git-release@sha256:b3a7d6a87981f8ed455e6b44c702e55afd95b3e628c324d7fd4f6f85728f792b # v6.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_PREFIX_REGEX: "azkustodata/v"
@@ -39,7 +35,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Release
-        uses: docker://antonyurchenko/git-release:v6
+        uses: docker://antonyurchenko/git-release@sha256:b3a7d6a87981f8ed455e6b44c702e55afd95b3e628c324d7fd4f6f85728f792b # v6.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_PREFIX_REGEX: "azkustoingest/v"

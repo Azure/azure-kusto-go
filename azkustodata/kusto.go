@@ -231,6 +231,7 @@ func (c *Client) QueryToJson(ctx context.Context, db string, query Statement, op
 	if err != nil {
 		return "", err
 	}
+	defer res.Close()
 
 	all, err := io.ReadAll(res)
 	if err != nil {
