@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added the `azkustoingestv2` module (1.0.0-preview) for queued ingestion through the Kusto Data Management (DM) REST API, alongside direct streaming and managed streaming with queued fallback. Supports local files, readers, existing blob sources, ingestion options, and queued-operation status tracking.
+
 ### Fixed
 
 - `NewConnectionStringBuilder` keeps everything after the first `=` in a value. An application key, password or token containing `=` was silently truncated, so authentication failed.
