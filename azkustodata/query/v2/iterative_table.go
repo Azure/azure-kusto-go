@@ -56,9 +56,9 @@ func NewIterativeTable(dataset *iterativeDataset, th TableHeader) (query.Iterati
 
 func (t *iterativeTable) finishTable(errs []OneApiError, cancelError error) {
 	if cancelError != nil {
-		t.reportError(cancelError)
+		sendLast(t.ctx, t.rows, query.RowResultError(cancelError))
 	} else if errs != nil {
-		t.reportError(combineOneApiErrors(errs))
+		sendLast(t.ctx, t.rows, query.RowResultError(combineOneApiErrors(errs)))
 	}
 	close(t.rows)
 }
@@ -72,12 +72,27 @@ func (t *iterativeTable) reportRow(row query.Row) bool {
 	}
 }
 
-func (t *iterativeTable) reportError(err error) bool {
+// sendLast delivers the error that ends a stream. It waits for the consumer like any other send, but once ctx is
+// cancelled and the buffer is full it discards buffered items until the error fits, so that a failed stream never
+// closes looking complete. A consumer that is reading at that moment can miss items from the middle of what was
+// buffered; it still ends with the error, and nothing that comes before an error can be relied on to be complete.
+// ch must be buffered and have no other sender.
+func sendLast[T any](ctx context.Context, ch chan T, v T) {
 	select {
-	case t.rows <- query.RowResultError(err):
-		return true
-	case <-t.ctx.Done():
-		return false
+	case ch <- v:
+		return
+	case <-ctx.Done():
+	}
+	for {
+		select {
+		case ch <- v:
+			return
+		default:
+		}
+		select {
+		case <-ch:
+		default:
+		}
 	}
 }
 
