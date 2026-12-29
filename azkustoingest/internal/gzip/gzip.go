@@ -122,6 +122,9 @@ func (s *Streamer) run() {
 		*size = amount
 
 		if err == nil {
+			err = zw.Flush()
+		}
+		if err == nil {
 			err = zw.Close()
 		}
 

@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -397,5 +399,120 @@ func TestUncompressedFileUploadErrorKeepsCause(t *testing.T) {
 	_, _, err := ing.UploadLocalToBlob(t.Context(), from, properties.All{})
 	if !errors.Is(err, errUpload) {
 		t.Fatalf("got err == %v, want it to wrap %v", err, errUpload)
+	}
+}
+
+func TestUploadErrorsRedactSASQuery(t *testing.T) {
+	t.Parallel()
+
+	const secret = "sig=super-secret-sas-token"
+	errCause := errors.New("connection reset")
+	transportErr := &url.Error{
+		Op:  "Put",
+		URL: "https://account.blob.core.windows.net/container/blob.csv.gz?sv=2020-08-04&" + secret,
+		Err: errCause,
+	}
+	containers4 := []string{
+		"https://account.blob.core.windows.net/container",
+		"https://account.blob.core.windows.net/container2",
+		"https://account.blob.core.windows.net/container3",
+		"https://account.blob.core.windows.net/container4",
+	}
+	queues := []string{"https://account.queue.core.windows.net/queue"}
+	props := properties.All{Ingestion: properties.Ingestion{Additional: properties.Additional{Format: properties.CSV}}}
+
+	check := func(t *testing.T, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("got nil error, want non-nil")
+		}
+		if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "sv=2020-08-04") {
+			t.Fatalf("error message leaked query string: %q", err.Error())
+		}
+		if !errors.Is(err, errCause) {
+			t.Fatalf("got err == %v, want it to wrap %v", err, errCause)
+		}
+		var urlErr *url.Error
+		if !errors.As(err, &urlErr) {
+			t.Fatalf("got err == %v, want *url.Error in chain", err)
+		}
+	}
+
+	failStream := func(context.Context, io.Reader, *azblob.Client, string, string, *azblob.UploadStreamOptions) (azblob.UploadStreamResponse, error) {
+		return azblob.UploadStreamResponse{}, transportErr
+	}
+
+	t.Run("reader final", func(t *testing.T) {
+		ing := &Ingestion{mgr: newFakeResourceManager(containers4[:1], queues, nil), uploadStream: failStream}
+		_, _, err := ing.UploadReaderToBlob(t.Context(), failingSource{io.EOF}, props)
+		check(t, err)
+	})
+	t.Run("reader retry limit", func(t *testing.T) {
+		ing := &Ingestion{mgr: newFakeResourceManager(containers4, queues, nil), uploadStream: failStream}
+		_, _, err := ing.UploadReaderToBlob(t.Context(), failingSource{io.EOF}, props)
+		check(t, err)
+	})
+	t.Run("reader non-seekable", func(t *testing.T) {
+		ing := &Ingestion{mgr: newFakeResourceManager(containers4[:2], queues, nil), uploadStream: failStream}
+		_, _, err := ing.UploadReaderToBlob(t.Context(), io.NopCloser(strings.NewReader("a,b,c\n")), props)
+		check(t, err)
+	})
+	t.Run("reader seek failure", func(t *testing.T) {
+		ing := &Ingestion{mgr: newFakeResourceManager(containers4[:2], queues, nil), uploadStream: failStream}
+		_, _, err := ing.UploadReaderToBlob(t.Context(), unseekableSource{errors.New("seek failed")}, props)
+		check(t, err)
+	})
+	t.Run("file retry limit", func(t *testing.T) {
+		from := filepath.Join(t.TempDir(), "data.csv")
+		if err := os.WriteFile(from, []byte("a,b,c\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ing := &Ingestion{mgr: newFakeResourceManager(containers4, queues, nil), uploadStream: failStream}
+		_, _, err := ing.UploadLocalToBlob(t.Context(), from, props)
+		check(t, err)
+	})
+	t.Run("file final", func(t *testing.T) {
+		from := filepath.Join(t.TempDir(), "data.csv")
+		if err := os.WriteFile(from, []byte("a,b,c\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ing := &Ingestion{mgr: newFakeResourceManager(containers4[:1], queues, nil), uploadStream: failStream}
+		_, _, err := ing.UploadLocalToBlob(t.Context(), from, props)
+		check(t, err)
+	})
+}
+
+type failOnceThenPanicReader struct {
+	calls int
+	err   error
+}
+
+func (r *failOnceThenPanicReader) Read(p []byte) (int, error) {
+	r.calls++
+	if r.calls == 1 {
+		return copy(p, "a,b,c\n"), r.err
+	}
+	panic("source was read again after returning an error")
+}
+
+func TestSourceErrReaderReturnsFirstErrorWithoutRereading(t *testing.T) {
+	t.Parallel()
+
+	wantErr := errors.New("first source error")
+	underlying := &failOnceThenPanicReader{err: wantErr}
+	r := &sourceErrReader{Reader: underlying}
+
+	buf := make([]byte, 6)
+	n, err := r.Read(buf)
+	if n != 6 || !errors.Is(err, wantErr) {
+		t.Fatalf("first Read: got (%d, %v), want (6, %v)", n, err, wantErr)
+	}
+
+	n, err = r.Read(buf)
+	if n != 0 || !errors.Is(err, wantErr) {
+		t.Fatalf("second Read: got (%d, %v), want (0, %v)", n, err, wantErr)
+	}
+	if underlying.calls != 1 {
+		t.Fatalf("underlying Read called %d times, want 1", underlying.calls)
 	}
 }

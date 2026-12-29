@@ -4,6 +4,7 @@ package queued
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -147,7 +148,7 @@ func (i *Ingestion) UploadLocalToBlob(ctx context.Context, from string, props pr
 	var lastErr error
 	for attempts, containerUri := range containers {
 		if attempts >= StorageMaxRetryPolicy {
-			return "", 0, errors.E(errors.OpFileIngest, errors.KBlobstore, fmt.Errorf("max retry policy reached: %w", lastErr)).SetNoRetry()
+			return "", 0, errors.E(errors.OpFileIngest, errors.KBlobstore, fmt.Errorf("max retry policy reached: %w", redactError(lastErr))).SetNoRetry()
 		}
 
 		client, containerName, err := i.upstreamContainer(containerUri)
@@ -173,7 +174,7 @@ func (i *Ingestion) UploadLocalToBlob(ctx context.Context, from string, props pr
 		}
 	}
 
-	return "", 0, errors.E(errors.OpFileIngest, errors.KBlobstore, fmt.Errorf("could not upload file to any container: %w", lastErr))
+	return "", 0, errors.E(errors.OpFileIngest, errors.KBlobstore, fmt.Errorf("could not upload file to any container: %w", redactError(lastErr)))
 }
 
 // UploadReaderToBlob uploads a file via an io.Reader and returns the blob URL and size.
@@ -218,7 +219,7 @@ func (i *Ingestion) UploadReaderToBlob(ctx context.Context, reader io.Reader, pr
 	var lastErr error
 	for attempts, containerUri := range containers {
 		if attempts >= StorageMaxRetryPolicy {
-			return "", 0, errors.E(errors.OpFileIngest, errors.KBlobstore, fmt.Errorf("max retry policy reached: %w", lastErr)).SetNoRetry()
+			return "", 0, errors.E(errors.OpFileIngest, errors.KBlobstore, fmt.Errorf("max retry policy reached: %w", redactError(lastErr))).SetNoRetry()
 		}
 
 		client, containerName, err := i.upstreamContainer(containerUri)
@@ -247,7 +248,7 @@ func (i *Ingestion) UploadReaderToBlob(ctx context.Context, reader io.Reader, pr
 			}
 			i.mgr.ReportStorageResourceResult(containerUri.Account(), false)
 			if !isSeekable {
-				return "", 0, errors.E(errors.OpFileIngest, errors.KLocalFileSystem, fmt.Errorf("reader does not support seeking, cannot retry: %w", err))
+				return "", 0, errors.E(errors.OpFileIngest, errors.KLocalFileSystem, fmt.Errorf("reader does not support seeking, cannot retry: %w", redactError(err)))
 			}
 			if attempts+1 >= len(containers) || attempts+1 >= StorageMaxRetryPolicy {
 				continue // This was the last attempt, so the source is not needed again.
@@ -255,11 +256,11 @@ func (i *Ingestion) UploadReaderToBlob(ctx context.Context, reader io.Reader, pr
 			if compressed {
 				// The source can't be rewound while the producer may still be reading it.
 				if waitErr := waitForProducer(ctx, gz); waitErr != nil {
-					return "", 0, errors.E(errors.OpFileIngest, errors.KLocalFileSystem, fmt.Errorf("could not wait for the reader to be released: %w (upload error: %w)", waitErr, lastErr)).SetNoRetry()
+					return "", 0, errors.E(errors.OpFileIngest, errors.KLocalFileSystem, fmt.Errorf("could not wait for the reader to be released: %w (upload error: %w)", waitErr, redactError(lastErr))).SetNoRetry()
 				}
 			}
 			if _, err := seeker.Seek(0, io.SeekStart); err != nil {
-				return "", 0, errors.E(errors.OpFileIngest, errors.KLocalFileSystem, fmt.Errorf("could not seek the reader to the start: %w (upload error: %w)", err, lastErr))
+				return "", 0, errors.E(errors.OpFileIngest, errors.KLocalFileSystem, fmt.Errorf("could not seek the reader to the start: %w (upload error: %w)", err, redactError(lastErr)))
 			}
 			continue
 		}
@@ -271,7 +272,7 @@ func (i *Ingestion) UploadReaderToBlob(ctx context.Context, reader io.Reader, pr
 		return fullUrl(client, containerName, blobName), size, nil
 	}
 
-	return "", 0, errors.E(errors.OpFileIngest, errors.KBlobstore, fmt.Errorf("problem uploading to IngestBlob Storage: %w", lastErr))
+	return "", 0, errors.E(errors.OpFileIngest, errors.KBlobstore, fmt.Errorf("problem uploading to IngestBlob Storage: %w", redactError(lastErr)))
 }
 
 // IngestBlob ingests a file from Azure Blob Storage into Kusto.
@@ -415,7 +416,7 @@ func (i *Ingestion) localToBlob(ctx context.Context, from string, client *azblob
 			return "", 0, sourceReadError(srcErr)
 		}
 		if err != nil {
-			return "", 0, errors.E(errors.OpFileIngest, errors.KBlobstore, fmt.Errorf("problem uploading to IngestBlob Storage: %w", err))
+			return "", 0, errors.E(errors.OpFileIngest, errors.KBlobstore, fmt.Errorf("problem uploading to IngestBlob Storage: %w", redactError(err)))
 		}
 		return fullUrl(client, container, blobName), gstream.InputSize(), nil
 	}
@@ -435,10 +436,42 @@ func (i *Ingestion) localToBlob(ctx context.Context, from string, client *azblob
 	)
 
 	if err != nil {
-		return "", 0, errors.E(errors.OpFileIngest, errors.KBlobstore, fmt.Errorf("problem uploading to IngestBlob Storage: %w", err))
+		return "", 0, errors.E(errors.OpFileIngest, errors.KBlobstore, fmt.Errorf("problem uploading to IngestBlob Storage: %w", redactError(err)))
 	}
 
 	return fullUrl(client, container, blobName), stat.Size(), nil
+}
+
+// redactedError strips query strings (such as SAS tokens) from *url.Error values in Error()
+// while preserving the original error chain via Unwrap().
+type redactedError struct {
+	err error
+}
+
+func redactError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return redactedError{err: err}
+}
+
+func (r redactedError) Error() string {
+	msg := r.err.Error()
+	var urlErr *url.Error
+	if !stderrors.As(r.err, &urlErr) || urlErr.URL == "" {
+		return msg
+	}
+	u, parseErr := url.Parse(urlErr.URL)
+	if parseErr != nil || u.RawQuery == "" {
+		return msg
+	}
+	redacted := *u
+	redacted.RawQuery = ""
+	return strings.ReplaceAll(msg, urlErr.URL, redacted.String())
+}
+
+func (r redactedError) Unwrap() error {
+	return r.err
 }
 
 // sourceReadError reports a failure of the data source. It is not a storage failure, so it is not retried.
@@ -453,6 +486,9 @@ type sourceErrReader struct {
 }
 
 func (r *sourceErrReader) Read(b []byte) (int, error) {
+	if r.err != nil {
+		return 0, r.err
+	}
 	n, err := r.Reader.Read(b)
 	if err != nil && err != io.EOF {
 		r.err = err
