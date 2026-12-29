@@ -26,9 +26,13 @@ func TestNoRedirects(t *testing.T) {
 		for _, test := range []struct {
 			name           string
 			failAtMetadata bool
+			customClient   bool
 		}{
 			{name: "cloud", failAtMetadata: true},
 			{name: "client"},
+			// A caller-supplied client without CheckRedirect must not re-enable redirects.
+			{name: "custom-cloud", failAtMetadata: true, customClient: true},
+			{name: "custom-client", customClient: true},
 		} {
 			t.Run(fmt.Sprintf("%s/%d", test.name, code), func(t *testing.T) {
 				t.Parallel()
@@ -47,19 +51,34 @@ func TestNoRedirects(t *testing.T) {
 					w.WriteHeader(code)
 				}))
 				t.Cleanup(server.Close)
+				// A reused port can leave cached metadata from another test's server under the same URL.
+				cloudInfoCache.Delete(server.URL)
 				t.Cleanup(func() { cloudInfoCache.Delete(server.URL) })
 
-				// Exercise the SDK's default HTTP client and its redirect policy.
-				client, err := New(NewConnectionStringBuilder(server.URL))
+				// Exercise the SDK's default HTTP client, or a caller's client without a redirect policy.
+				var options []Option
+				var callerClient *http.Client
+				if test.customClient {
+					callerClient = &http.Client{Timeout: 30 * time.Second}
+					options = append(options, WithHttpClient(callerClient))
+				}
+				client, err := New(NewConnectionStringBuilder(server.URL), options...)
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, client.Close()) })
+				if callerClient != nil {
+					assert.Nil(t, callerClient.CheckRedirect, "the caller's client must not be modified")
+					assert.Equal(t, callerClient.Timeout, client.HttpClient().Timeout)
+				}
 
-				_, err = client.Query(context.Background(), "db", kql.New("table"))
-				require.Error(t, err)
 				if test.failAtMetadata {
+					// Loopback hosts are trusted without the auth metadata, so request it directly with the SDK's client.
+					_, err = getMetadata(context.Background(), server.URL, client.HttpClient())
+					require.Error(t, err)
 					assert.Contains(t, err.Error(), fmt.Sprintf("error %d %s", code, http.StatusText(code)))
 					assert.Contains(t, err.Error(), "metadata")
 				} else {
+					_, err = client.Query(context.Background(), "db", kql.New("table"))
+					require.Error(t, err)
 					var httpError *errors.HttpError
 					require.ErrorAs(t, err, &httpError)
 					assert.Equal(t, code, httpError.StatusCode)
@@ -440,7 +459,7 @@ func TestUntrustedEndpointNeverReceivesToken(t *testing.T) {
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "could not validate endpoint")
 			assert.Empty(t, rt.authHeaders, "token must not be sent to an untrusted endpoint")
-			assert.Equal(t, []string{metadataPath}, rt.paths)
+			assert.Empty(t, rt.paths, "an untrusted endpoint must not receive any request, including the auth metadata request")
 		})
 	}
 }
@@ -517,6 +536,36 @@ func TestTokenProviderRejectsUntrustedMetadataSource(t *testing.T) {
 	assert.Empty(t, rt.authHeaders)
 }
 
+func TestWithHttpClientKeepsCallerRedirectPolicy(t *testing.T) {
+	t.Parallel()
+	callerClient := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return nil }}
+	client, err := New(NewConnectionStringBuilder("https://mycluster.westus.kusto.windows.net").WithTokenCredential(&countingCredential{}),
+		WithHttpClient(callerClient))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+	assert.Same(t, callerClient, client.HttpClient())
+}
+
+func TestNewConnRejectsUserInfo(t *testing.T) {
+	t.Parallel()
+	for _, endpoint := range []string{
+		"https://user:secret@mycluster.westus.kusto.windows.net",
+		"https://user:secret@mycluster.westus.kusto.windows.net:bad",
+	} {
+		client, err := New(NewConnectionStringBuilder("https://mycluster.westus.kusto.windows.net").WithTokenCredential(&countingCredential{}))
+		require.NoError(t, err)
+		_, err = NewConn(endpoint, client.Auth(), &http.Client{}, client.ClientDetails())
+		require.Error(t, err, endpoint)
+		assert.NotContains(t, err.Error(), "secret", endpoint)
+		assert.False(t, errors.Retry(err), endpoint)
+	}
+
+	_, err := New(NewConnectionStringBuilder("https://user:secret@mycluster.westus.kusto.windows.net").WithTokenCredential(&countingCredential{}))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "must not contain user info")
+	assert.NotContains(t, err.Error(), "secret")
+}
+
 type closeRecorder struct {
 	io.Reader
 	closed atomic.Bool
@@ -570,8 +619,11 @@ func TestEndpointValidationHonorsContext(t *testing.T) {
 func TestEndpointValidationRetryClassification(t *testing.T) {
 	t.Parallel()
 
+	// Only a well-known Kusto host triggers the metadata request needed to check its cloud.
+	const transientEndpoint = "https://retry-transient.westus.kusto.windows.net"
+	forgetMetadata(t, transientEndpoint)
 	transient := &recordingTransport{metadata: untrustedMetadata, metaStatus: http.StatusServiceUnavailable}
-	_, err := newRecordingClient(t, "https://retry-transient.example.com", transient).Query(context.Background(), "db", kql.New("print 1"))
+	_, err := newRecordingClient(t, transientEndpoint, transient).Query(context.Background(), "db", kql.New("print 1"))
 	require.Error(t, err)
 	assert.True(t, errors.Retry(err), "a metadata fetch failure may be transient and must stay retryable: %v", err)
 	assert.Empty(t, transient.authHeaders)

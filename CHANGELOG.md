@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `TrustedEndpoints.SetOverridePolicy` now takes precedence over the well-known Kusto endpoints.
+- Cluster URIs containing user info are now rejected.
+- Endpoints that can't be trusted from their host name are now rejected before the auth metadata request. Added `TrustedEndpoints.ValidateTrustedEndpointLazy`.
+- An HTTP client passed to `WithHttpClient` no longer follows redirects unless it sets its own `CheckRedirect`. The client passed in is not modified.
 - `NewConnectionStringBuilder` keeps everything after the first `=` in a value. An application key, password or token containing `=` was silently truncated, so authentication failed.
 - Query and management request bodies are no longer built in a pooled buffer. `http.Client.Do` can return before the transport has finished sending the body (an early response, an error, a cancelled context), and the buffer, already back in the pool, could be reset and refilled by the next request while still being sent: a data race that could send one request with another's body.
 - Streaming ingestion now rejects database and table names that are empty, `.`, `..`, or contain `/` or `\`, instead of building a request URL with a different path. The payload is closed when a request is rejected before it is sent. `azkustoingest` streaming and managed ingestion check the names before opening, reading or compressing the payload; empty names, names containing `/` or `\`, and malformed percent escapes are rejected. Managed ingestion sends `.`/`..` names to queued ingestion instead of streaming. These early checks also apply with the `azkustodata` version currently required by `azkustoingest`. Release `azkustodata` before bumping it in `azkustoingest`.

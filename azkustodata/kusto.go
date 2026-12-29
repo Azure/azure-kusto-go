@@ -63,11 +63,12 @@ func New(kcsb *ConnectionStringBuilder, options ...Option) (*Client, error) {
 	}
 
 	if client.http == nil {
-		client.http = &http.Client{
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+		client.http = &http.Client{CheckRedirect: noRedirect}
+	} else if client.http.CheckRedirect == nil {
+		// Copy so the caller's client, which may be used elsewhere, is not modified.
+		httpClient := *client.http
+		httpClient.CheckRedirect = noRedirect
+		client.http = &httpClient
 	}
 
 	conn, err := NewConn(endpoint, *auth, client.http, client.clientDetails)
@@ -79,6 +80,13 @@ func New(kcsb *ConnectionStringBuilder, options ...Option) (*Client, error) {
 	return client, nil
 }
 
+// noRedirect makes the client return redirect responses instead of following them.
+func noRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+// WithHttpClient sets the HTTP client used for all requests. Redirects are not followed unless the client sets its own
+// CheckRedirect; the client passed in is not modified.
 func WithHttpClient(client *http.Client) Option {
 	return func(c *Client) {
 		c.http = client
