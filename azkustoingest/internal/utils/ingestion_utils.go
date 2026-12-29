@@ -16,6 +16,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/service"
 
 	"github.com/Azure/azure-kusto-go/azkustoingest/ingestoptions"
+	"github.com/Azure/azure-kusto-go/azkustoingest/internal/properties"
 	"github.com/Azure/azure-kusto-go/azkustoingest/internal/resources"
 )
 
@@ -94,7 +95,7 @@ func EstimateRawDataSize(compression ingestoptions.CompressionType, fileSize int
 func CompressionDiscovery(fName string) ingestoptions.CompressionType {
 	var ext string
 	if strings.HasPrefix(strings.ToLower(fName), "http") {
-		ext = strings.ToLower(filepath.Ext(path.Base(fName)))
+		ext = strings.ToLower(filepath.Ext(path.Base(properties.TrimBlobCredentials(fName))))
 	} else {
 		ext = strings.ToLower(filepath.Ext(fName))
 	}

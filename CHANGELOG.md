@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The format and compression type of a blob are now detected when its URI carries credentials. With `;managed_identity=...` or a storage key, a blob such as `file.json` was ingested as CSV. With those or a SAS token, a `.gz` or `.zip` blob was treated as uncompressed, so managed ingestion could stream blobs over the streaming size limit and reported a raw data size 11 times too small.
+
 ## [1.3.0] - 2026-12-29
 
 ### Added

@@ -177,11 +177,24 @@ func (d DataFormat) ShouldCompress() bool {
 	return true
 }
 
+// TrimBlobCredentials removes what may follow the name in a blob URI: a SAS token ("?..."), or a storage key or
+// managed identity (";..."). Local paths are returned unchanged, as their names may contain these characters.
+func TrimBlobCredentials(fName string) string {
+	lower := strings.ToLower(fName)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		if i := strings.IndexAny(fName, "?;"); i >= 0 {
+			return fName[:i]
+		}
+	}
+
+	return fName
+}
+
 // DataFormatDiscovery looks at the file name and tries to discern what the file format is.
 func DataFormatDiscovery(fName string) DataFormat {
-	name := fName
+	name := TrimBlobCredentials(fName)
 
-	u, err := url.Parse(fName)
+	u, err := url.Parse(name)
 	if err == nil && u.Scheme != "" {
 		name = u.Path
 	}
