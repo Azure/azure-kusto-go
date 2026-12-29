@@ -22,10 +22,11 @@ import (
 )
 
 type compressionTransport struct {
-	mu        sync.Mutex
-	blocks    map[string][]byte
-	uploads   [][]byte
-	streaming [][]byte
+	mu          sync.Mutex
+	blocks      map[string][]byte
+	uploads     [][]byte
+	uploadPaths []string
+	streaming   [][]byte
 }
 
 func (c *compressionTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -92,8 +93,10 @@ func (c *compressionTransport) RoundTrip(req *http.Request) (*http.Response, err
 				uploaded = append(uploaded, block...)
 			}
 			c.uploads = append(c.uploads, uploaded)
+			c.uploadPaths = append(c.uploadPaths, req.URL.Path)
 		case "":
 			c.uploads = append(c.uploads, body)
+			c.uploadPaths = append(c.uploadPaths, req.URL.Path)
 		default:
 			return nil, fmt.Errorf("unexpected blob operation: %s", req.URL)
 		}

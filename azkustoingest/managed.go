@@ -193,6 +193,7 @@ func (m *Managed) managedStreamImpl(ctx context.Context, payload io.ReadCloser, 
 	if compress {
 		compressed = gzip.Compress(io.NopCloser(payload), m.streaming.gzipProvider)
 		props.Source.DontCompress = true
+		props.Source.CompressionType = ingestoptions.GZIP
 	}
 
 	maxSize := maxStreamingSize

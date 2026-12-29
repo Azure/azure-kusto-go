@@ -100,6 +100,8 @@ func TestManagedAlternativeCompressionFallback(t *testing.T) {
 					require.Equal(t, expected, body, "each streaming retry must replay the complete gzip stream")
 				}
 				require.Len(t, transport.uploads, 1)
+				require.True(t, strings.HasSuffix(transport.uploadPaths[0], ".gz"),
+					"compressed fallback must be uploaded as .gz, got %s", transport.uploadPaths[0])
 				require.True(t, bytes.Equal(expected, transport.uploads[0]),
 					"queued fallback must preserve the complete gzip stream without recompression (expected %d bytes, got %d)",
 					len(expected), len(transport.uploads[0]))
